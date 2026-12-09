@@ -5,13 +5,13 @@ import { acquireLease, delKv, getKv, leaseHeld, putKv, releaseLease, ownsLease }
 import { McpJobAccessError, type McpClient } from '../mcp';
 import { findKey, upworkClient } from '../oauth';
 import { loadSettings, loadState, parseSettingsSnapshot, patchState, reportEmails, type Env, type Settings, type State } from '../settings';
-import { cannotApply, CLOSED_REASON, connectsOverLimit } from './filters';
+import { cannotApply, CLOSED_REASON, connectsOverLimit, freelancerLocationMismatch, LOCATION_NOTE, requiredFreelancerCountries } from './filters';
 import { answerQuestions, rewriteLetter, type JobForClaude } from '../claude';
 import { checkAnswers, checkLetter, cleanScreeningAnswer, metaLanguageIn, repairFirstPerson, thirdPersonIn, resolveSendBid, type Answer } from './letter';
 import { loadTrackRecord, profileForClaude } from './profile';
 import { loadSnapshot } from './snapshot';
 import { createPreview } from './preview';
-import { alertAction, boostBid, boostSkipReason, boostReasonText, classifyFailure, connectsGate, isBoostRefusal, isJobClosedOrMissing, jobDetailsAreFresh, JOB_LOOKUP_ATTEMPTS, lookupRetryDelayMs, readConfirm, sendGate, finiteNumber } from './sendRules';
+import { alertAction, boostBid, boostSkipReason, boostReasonText, classifyFailure, connectsGate, isBoostRefusal, isJobClosedOrMissing, isLocationIneligible, jobDetailsAreFresh, JOB_LOOKUP_ATTEMPTS, lookupRetryDelayMs, readConfirm, sendGate, finiteNumber } from './sendRules';
 import { invitedJobIds, jobDetails } from './write';
 import { clearThrottle, heldByUpwork, isThrottle, noteThrottle, pauseForWarning, pendingUpworkWait, recordUpworkError, slowDownNote, UpworkBusy } from '../upworkPace';
 import { clearStall, confirmProposalId, markStallOpen, markSubmitted, recoverSubmittedRows, requeueNeverConfirmed } from './submitted';
@@ -114,6 +114,15 @@ const sql = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
 async function setNote(env: Env, note: string | null) {
   const st = await loadState(env);
   if (st.senderNote !== note) await patchState(env, { senderNote: note });
+}
+
+async function skipLocation(env: Env, row: Row, summary: SendSummary): Promise<SendSummary> {
+  await setProposal(env, row.id, {
+    status: 'skipped', submitted_at: null, error: LOCATION_NOTE, skipped_at: sql(new Date()), skipped_by: null,
+  });
+  await env.DB.prepare("UPDATE jobs SET status = 'filtered', reason = ? WHERE id = ?").bind(LOCATION_NOTE, row.job_id).run();
+  summary.note = LOCATION_NOTE;
+  return summary;
 }
 
 async function setProposal(env: Env, id: number, fields: Record<string, string | number | null>) {
@@ -404,6 +413,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
         }
         if (kind !== 'refused') throw e;
         await delKv(env, lookupKey(row.id));
+        if (isLocationIneligible(e)) return await skipLocation(env, row, summary);
         if (!isJobClosedOrMissing(e)) {
           await setProposal(env, row.id, { status: 'failed', error: `Upwork refused to open the job: ${errText(e)}` });
           summary.note = 'Upwork refused to open a job.';
@@ -415,6 +425,12 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       }
       await stampJobDetails(env, row.job_id);
     }
+    let savedCountries: string[] | null = null;
+    const snap = await loadSnapshot(env, row.job_id);
+    if (snap?.rawPayload) {
+      try { savedCountries = requiredFreelancerCountries(JSON.parse(snap.rawPayload)); } catch { /* an unreadable payload is not a restriction */ }
+    }
+    if (freelancerLocationMismatch(live.freelancerCountry, [savedCountries, d?.restrictedCountries])) return await skipLocation(env, row, summary);
     const invited = await invitedJobIds(client, state);
     const drop = !d ? (invited.has(row.job_id) ? 'Invited: answer the invitation on Upwork' : null)
       : d.applied ? 'Already applied on Upwork (no Connects spent)'
@@ -510,6 +526,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       }
     } catch (e) {
       // Nothing was sent at the preview step, so the proposal can go back to approved.
+      if (isLocationIneligible(e)) return await skipLocation(env, row, summary);
       const kind = classifyFailure(e);
       if (kind === 'transient') return await scheduleTransientRetry(env, row, summary, PREP_EXHAUSTED, PREP_RETRY_NOTE);
       // JOB_IS_NO_LONGER_AVAILABLE lands here: the proposal is closed and is not retried.
@@ -588,6 +605,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
         await setProposal(env, row.id, { status: 'pending', submitted_at: null, approved_at: null, approved_via: null, settings_snapshot: null, error: errText(e) });
         summary.note = errText(e); return summary;
       }
+      if (isLocationIneligible(e)) return await skipLocation(env, row, summary);
       if (isJobClosedOrMissing(e)) {
         await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${errText(e)}` });
         await countError(env, s, errText(e));
@@ -641,6 +659,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       return summary;
     }
     if (!out.ok) {
+      if (isLocationIneligible(new Error(out.message))) return await skipLocation(env, row, summary);
       if (isJobClosedOrMissing(new Error(out.message))) {
         await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${out.message}` });
         await countError(env, s, out.message);

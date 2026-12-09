@@ -6,6 +6,7 @@ import { boundPromptDescription } from '../src/claude';
 import * as claude from '../src/claude';
 import { getKv, putKv } from '../src/kv';
 import * as loom from '../src/loom';
+import { LOCATION_NOTE } from '../src/pipeline/filters';
 import { addJob } from '../src/pipeline/jobs';
 import { handleApi } from '../src/api';
 import { draftReadyKey, runWriter } from '../src/pipeline/write';
@@ -720,4 +721,79 @@ it('keeps Review drafts pending, blocks an internal letter before Upwork, and do
   await runWriter(blocked);
   expect(blocked.sqlite.prepare('SELECT status, approved_via, bid, job_type FROM proposals WHERE job_id = ?').get(fixedId)).toMatchObject({ status: 'approved', approved_via: 'auto-submit', bid: 300, job_type: 'fixed' });
   expect(client).not.toHaveBeenCalled();
+});
+
+it('drops a location-limited Hyperbach job before scoring when the account country is known', async () => {
+  const e = { ...env(), INDEPENDENT_DRAFTS: 'true', ANTHROPIC_API_KEY: 'synthetic' };
+  await ready(e, 'auto');
+  const s = structuredClone(DEFAULT_SETTINGS);
+  s.letter = { template: 'Hi there,\n\nThe fixed letter.', opening: 'off', rules: '' };
+  s.loom.sourceUrl = 'https://www.loom.com/share/sourcevideo';
+  s.freelancerCountry = 'Philippines';
+  await saveSettings(e, s);
+  const score = vi.spyOn(claude, 'scoreJob').mockResolvedValue({ profileFit: 90, winSimilarity: null, reason: 'Synthetic fit', pros: [], cons: [] });
+  vi.spyOn(loom, 'copyForJob').mockResolvedValue(null);
+  const limited = '2115559352186121991';
+  const open = '2115559352186121992';
+  await persistSnapshot(e, { jobId: limited, source: 'apify', partial: false, raw: { ...rich(), qual_countries: ['United States'], url: `https://www.upwork.com/jobs/~02${limited}` }, provenance: { source: 'apify' } });
+  await addJob(e, { jobUrl: `https://www.upwork.com/jobs/~02${limited}`, title: rich().title, automatic: true });
+  await persistSnapshot(e, { jobId: open, source: 'apify', partial: false, raw: { ...rich(), qual_countries: null, url: `https://www.upwork.com/jobs/~02${open}` }, provenance: { source: 'apify' } });
+  await addJob(e, { jobUrl: `https://www.upwork.com/jobs/~02${open}`, title: rich().title, automatic: true });
+  expect(e.sqlite.prepare('SELECT status, reason FROM jobs WHERE id = ?').get(limited)).toMatchObject({ status: 'filtered', reason: LOCATION_NOTE });
+  expect(e.sqlite.prepare('SELECT status FROM jobs WHERE id = ?').get(open)?.status).toBe('matched');
+  await runWriter(e);
+  expect(score).toHaveBeenCalledTimes(1);
+  expect(e.sqlite.prepare('SELECT job_id FROM proposals').all().map((row: { job_id: string }) => row.job_id)).toEqual([open]);
+  expect(e.sqlite.prepare('SELECT status, reason FROM jobs WHERE id = ?').get(limited)).toMatchObject({ status: 'filtered', reason: LOCATION_NOTE });
+});
+
+it('skips a confirm_preview location refusal without retrying or counting a failed bid', async () => {
+  vi.useFakeTimers();
+  const e = { ...env(), INDEPENDENT_DRAFTS: 'true' };
+  await ready(e, 'auto');
+  const s = structuredClone(DEFAULT_SETTINGS);
+  s.sendingEnabled = true;
+  s.caps.activeStart = s.caps.activeEnd = '00:00';
+  s.letter = { template: 'Hi there,\n\nThe fixed letter.', opening: 'off', rules: '' };
+  await saveSettings(e, s);
+  await patchState(e, { consecutiveErrors: 2, upwork: { connected: true, orgUid: 'mock', toolNames: {
+    find_jobs: 'find_jobs', list_freelancer_proposals: 'list_freelancer_proposals', get_freelancer_dashboard: 'get_freelancer_dashboard',
+    manage_proposals: 'manage_proposals', confirm_preview: 'confirm_preview',
+  } } });
+  await putKv(e, 'upwork_tokens', await seal(e, { accessToken: 'synthetic', expiresAt: Date.now() + 3600_000 }));
+  e.sqlite.prepare("INSERT INTO jobs (id, title, url, status) VALUES (?, 'Klaviyo flows', ?, 'proposed')").run(id, `https://www.upwork.com/jobs/~02${id}`);
+  e.sqlite.prepare("INSERT INTO proposals (job_id, title, cover_letter, bid, job_type, score, status, approved_via, approved_at, create_params) VALUES (?, 'Klaviyo flows', 'Hi there,\n\nThe fixed letter.', 40, 'hourly', 90, 'approved', 'dashboard', datetime('now'), '{}')").run(id);
+  let confirms = 0;
+  const location = JSON.stringify({ error_code: 'CLIENT', reason: "This job is restricted to freelancers in specific locations and your location isn't eligible" });
+  vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
+    const m = JSON.parse(String(init.body));
+    let result: unknown = {};
+    if (m.method === 'initialize') result = { protocolVersion: '2025-06-18' };
+    if (m.method === 'tools/call') {
+      const name = m.params.name;
+      if (name === 'confirm_preview') {
+        confirms++;
+        result = { isError: true, content: [{ type: 'text', text: location }] };
+      } else {
+        let data: unknown = {};
+        if (name === 'get_freelancer_dashboard') data = { connectsBalance: 40 };
+        if (name === 'find_jobs') data = { connects_cost: 8, connects_balance: 40, can_apply: true, applied: false, marketplaceJobPosting: { content: { description: 'Build the flows.' } } };
+        if (name === 'list_freelancer_proposals') data = { invitations: [] };
+        if (name === 'manage_proposals') data = { preview_id: 'preview-location', connects_cost: 8, can_apply: true, questions: [] };
+        result = { structuredContent: data };
+      }
+    }
+    return new Response(m.id === undefined ? null : JSON.stringify({ jsonrpc: '2.0', id: m.id, result }), { status: m.id === undefined ? 202 : 200, headers: { 'content-type': 'application/json' } });
+  });
+  await finishPipeline(runSender(e));
+  const row = e.sqlite.prepare('SELECT status, error, skipped_at FROM proposals').get() as { status: string; error: string; skipped_at: string | null };
+  expect(row).toMatchObject({ status: 'skipped', error: LOCATION_NOTE });
+  expect(row.skipped_at).toBeTruthy();
+  expect(e.sqlite.prepare('SELECT status, reason FROM jobs').get()).toMatchObject({ status: 'filtered', reason: LOCATION_NOTE });
+  expect(confirms).toBe(1);
+  const state = await loadState(e);
+  expect(state.consecutiveErrors).toBe(2);
+  expect(state.paused).toBe(false);
+  await finishPipeline(runSender(e));
+  expect(confirms).toBe(1);
 });

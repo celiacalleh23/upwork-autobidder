@@ -34,6 +34,7 @@ export interface Settings {
   minHourlyRate: number;
   verifiedOnly: boolean;
   allowedCountries: string[]; // client countries to bid for; empty = any
+  freelancerCountry: string; // Rafa's country. Empty = do not filter location-restricted jobs.
   maxExistingProposals: number; // 0 = no limit
   minScore: number;
   letter: { template: string; rules: string; opening: 'sentence' | 'off' }; // opening: Claude's one personal sentence, or none
@@ -103,6 +104,7 @@ export const DEFAULT_SETTINGS: Settings = {
   minHourlyRate: 30,
   verifiedOnly: true,
   allowedCountries: [],
+  freelancerCountry: '',
   maxExistingProposals: 50,
   minScore: 70,
   letter: {
@@ -317,6 +319,7 @@ export function validateSettings(input: unknown): Settings {
     minHourlyRate: num(i.minHourlyRate, 0, 1000, 'Minimum hourly rate'),
     verifiedOnly: bool(i.verifiedOnly),
     allowedCountries: list(i.allowedCountries, 'Client countries'),
+    freelancerCountry: str(i.freelancerCountry, 80, "Rafa's country"),
     maxExistingProposals: num(i.maxExistingProposals, 0, 100, 'Maximum existing proposals'),
     minScore: num(i.minScore, 0, 100, 'Minimum match score'),
     letter: { template: str(i.letter.template, 8000, 'Letter template'), rules: str(i.letter.rules, 4000, 'Letter rules'), opening: oneOf(i.letter.opening, ['sentence', 'off'] as const, 'Personal sentence') },

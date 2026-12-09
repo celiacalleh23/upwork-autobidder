@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { LOCATION_NOTE } from '../src/pipeline/filters';
 import { displayNote } from '../src/pipeline/proposalNote';
 
 const long = `Saved from the public snapshot. Applied status, Connects, balance, boost, and final screening questions are checked on Upwork before anything is sent. Bid USD 30/hour is Rafa's rate because the client stated no hourly rate. It is not the client's budget. Still missing in the source: client hourly rate; applicant count. Approving still sends with the data on this card. An hourly job with no client rate uses Rafa's USD 30/hour. A fixed-price job with no amount needs an amount in Edit. Feed screening questions were missing or empty, so they stay unknown. An AI hint from the feed was stored and was not used as a question.`;
@@ -23,5 +24,7 @@ describe('displayNote', () => {
     expect(displayNote({ error: lookup, status: 'failed' })).toEqual({ text: "Couldn't re-check the job on Upwork (temporary lookup error).", error: true });
     const wording = 'Not sent: the letter contains internal wording.';
     expect(displayNote({ error: wording, status: 'pending' })).toEqual({ text: wording, error: true });
+    expect(displayNote({ error: LOCATION_NOTE, status: 'skipped' })).toEqual({ text: LOCATION_NOTE, error: false });
+    expect(displayNote({ error: 'Upwork refused the proposal: This job is restricted to freelancers in specific locations and your location isn\'t eligible', status: 'failed' })).toEqual({ text: LOCATION_NOTE, error: false });
   });
 });

@@ -1,6 +1,6 @@
 import { acquireLease, releaseLease } from '../kv';
-import type { Env, Settings } from '../settings';
-import { containsTerm, recheckStored, reopenable, stripUntrusted, type StoredJob } from './filters';
+import { loadSettings, type Env, type Settings } from '../settings';
+import { containsTerm, freelancerLocationMismatch, locationFields, recheckStored, reopenable, requiredFreelancerCountries, stripUntrusted, type StoredJob } from './filters';
 import { loadSnapshot, persistSnapshot } from './snapshot';
 
 // Jobs arrive by manual link, Upwork discovery, or Apify. Automatic sources share canonical
@@ -32,7 +32,7 @@ export type AddResult =
 export async function addJob(env: Env, input: {
   jobUrl?: unknown; title?: unknown; postedAt?: unknown; automatic?: boolean;
   description?: unknown; descriptionKind?: unknown; jobType?: unknown; budget?: unknown; proposalsTier?: unknown;
-  client?: unknown; skills?: unknown;
+  client?: unknown; skills?: unknown; location?: unknown;
 }): Promise<AddResult> {
   const id = jobIdFromUrl(String(input.jobUrl ?? ''));
   if (!id) return { ok: false, id: null, reason: 'Paste an Upwork job link (https://www.upwork.com/jobs/…).' };
@@ -62,6 +62,8 @@ export async function addJob(env: Env, input: {
     if (typeof input.proposalsTier === 'string' && input.proposalsTier.trim()) raw.proposals_tier = input.proposalsTier;
     if (input.client && typeof input.client === 'object' && !Array.isArray(input.client)) raw.client = input.client;
     if (Array.isArray(input.skills)) raw.skills = input.skills;
+    const postedLocation = locationFields(input.location) ?? (input.location && typeof input.location === 'object' && !Array.isArray(input.location) ? input.location as Record<string, unknown> : null);
+    if (postedLocation) Object.assign(raw, postedLocation);
     await persistSnapshot(env, {
       jobId: id, source: input.automatic ? 'automatic' : 'manual', partial: true,
       raw,
@@ -83,9 +85,18 @@ export async function addJob(env: Env, input: {
         } catch { /* a damaged saved payload stays as it was */ }
       }
     }
+    const saved = await loadSnapshot(env, id);
+    let savedCountries: string[] | null = null;
+    if (saved?.rawPayload) {
+      try { savedCountries = requiredFreelancerCountries(JSON.parse(saved.rawPayload)); } catch { /* an unreadable payload is not a restriction */ }
+    }
+    const settings = await loadSettings(env);
+    const locationBlock = freelancerLocationMismatch(settings.freelancerCountry, [savedCountries, requiredFreelancerCountries(raw)]);
+    const status = locationBlock ? 'filtered' : 'matched';
+    const reason = locationBlock ?? ADDED_REASON;
     const change = existing
-      ? env.DB.prepare("UPDATE jobs SET status = 'matched', reason = ? WHERE id = ? AND status NOT IN ('matched', 'proposed')").bind(ADDED_REASON, id)
-      : env.DB.prepare("INSERT OR IGNORE INTO jobs (id, title, url, status, reason, posted_at) VALUES (?, ?, ?, 'matched', ?, ?)").bind(id, title, jobUrl(id), ADDED_REASON, posted);
+      ? env.DB.prepare("UPDATE jobs SET status = ?, reason = ? WHERE id = ? AND status NOT IN ('matched', 'proposed')").bind(status, reason, id)
+      : env.DB.prepare("INSERT OR IGNORE INTO jobs (id, title, url, status, reason, posted_at) VALUES (?, ?, ?, ?, ?, ?)").bind(id, title, jobUrl(id), status, reason, posted);
     await env.DB.batch([change, env.DB.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").bind(key, id)]);
     return { ok: true, id, status: existing ? 'requeued' : 'added' };
   } finally { await releaseLease(env, 'intake', lease); }

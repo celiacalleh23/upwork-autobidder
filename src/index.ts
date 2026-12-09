@@ -12,6 +12,7 @@ import { checkPassword, clearCookie, hasSession, loginPage, loginSetupError, ses
 import { MissingKey } from './crypto';
 import { callbackPurpose, checkUpwork, finishUpworkAuth, OAuthError, startUpworkAuth } from './oauth';
 import { runWriter } from './pipeline/write';
+import { LOCATION_NOTE } from './pipeline/filters';
 import { syncDue, syncTrackRecord } from './pipeline/profile';
 import { refreshConnects, runSender } from './pipeline/send';
 import { sendDue } from './pipeline/pace';
@@ -81,6 +82,11 @@ function ensureSchema(env: Env): Promise<void> {
         }
       }
     }
+    // A location refusal is not a failed bid. Rows already stored that way are marked skipped.
+    await env.DB.prepare(
+      `UPDATE proposals SET status = 'skipped', error = ?, skipped_at = COALESCE(skipped_at, datetime('now'))
+       WHERE status IN ('failed', 'unknown') AND (error LIKE '%restricted to freelancers in specific locations%' OR error LIKE '%location isn''t eligible%')`,
+    ).bind(LOCATION_NOTE).run();
   })().catch((e) => { schemaReady = null; throw e; });
   return schemaReady;
 }

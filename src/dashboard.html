@@ -379,6 +379,11 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
         <div class="addrow"><input type="text" id="ctInput" placeholder="e.g. United States" aria-labelledby="ctLbl" maxlength="60"><button type="button" class="btn outline" id="ctAdd">Add</button></div>
         <span class="hint">Jobs with an unknown client country are kept. Leave empty for any country. Use Upwork's spelling: United States, Canada, United Kingdom (USA and UK also work).</span>
       </div>
+      <div class="field">
+        <label for="freelancerCountry">Rafa's country</label>
+        <input type="text" id="freelancerCountry" maxlength="80" placeholder="e.g. Philippines" autocomplete="off">
+        <span class="hint">Jobs limited to freelancers in other countries are skipped before a proposal is written. Leave blank and those jobs are kept. Use Upwork's spelling; USA and UK also work.</span>
+      </div>
       <div class="grid">
         <div class="field"><label for="minFixedBudget">Minimum fixed budget (USD)</label><input type="number" id="minFixedBudget" min="0" step="10"></div>
         <div class="field"><label for="minHourlyRate">Minimum hourly rate (USD)</label><input type="number" id="minHourlyRate" min="0" step="1"></div>
@@ -1099,6 +1104,7 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
     $('discOn').checked = s.disclosure.enabled; $('discLine').value = s.disclosure.line;
     $('bidHourly').value = s.bid.hourly; $('bidFixed').value = s.bid.fixed; $('profileRate').value = s.bid.profileRate;
     $('profileSummary').value = s.profileSummary;
+    $('freelancerCountry').value = s.freelancerCountry || '';
     $('wWins').value = s.scoreWeights.wins; $('wProfile').value = s.scoreWeights.profile;
     loadTrack();
     $('loomUrl').value = s.loom.sourceUrl; $('loomDelete').value = s.loom.deleteAfterDays;
@@ -1124,6 +1130,7 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
   function readForm() {
     return {
       keywords: kw, titleOnly: $('titleOnly').checked, exclude: ex, allowedCountries: ct,
+      freelancerCountry: $('freelancerCountry').value.trim(),
       minFixedBudget: Number($('minFixedBudget').value), minHourlyRate: Number($('minHourlyRate').value),
       verifiedOnly: $('verifiedOnly').checked, maxExistingProposals: Number($('maxExistingProposals').value), minScore: Number($('minScore').value),
       letter: { template: $('letterTemplate').value, rules: $('letterRules').value, opening: $('letterOpening').value },

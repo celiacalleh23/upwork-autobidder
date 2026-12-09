@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cannotApply, CLOSED_REASON, connectsOverLimit, containsTerm, evaluateJob, reopenable, normalizeCountry, parseBudget, recheckStored, stripUntrusted, tierLowerBound, type UpworkJob } from '../src/pipeline/filters';
+import { cannotApply, CLOSED_REASON, connectsOverLimit, containsTerm, evaluateJob, freelancerLocationMismatch, LOCATION_NOTE, locationFields, reopenable, requiredFreelancerCountries, normalizeCountry, parseBudget, recheckStored, stripUntrusted, tierLowerBound, type UpworkJob } from '../src/pipeline/filters';
 import { DEFAULT_SETTINGS, type Settings } from '../src/settings';
 
 // Siv's answers (BUILD_PLAN §11a): Klaviyo in title or description, US/CA/UK clients, no other filters.
@@ -159,6 +159,44 @@ describe('cannotApply', () => {
   });
 });
 
+
+describe('freelancer location restriction', () => {
+  const us = ['united states'];
+  it('reads Hyperbach qual_countries and ignores an open or missing list', () => {
+    expect(requiredFreelancerCountries({ qual_countries: ['United States'] })).toEqual(us);
+    expect(requiredFreelancerCountries({ qual_countries: ['USA', 'Canada'] })).toEqual(['united states', 'canada']);
+    expect(requiredFreelancerCountries({ qual_countries: ['Philippines'] })).toEqual(['philippines']);
+    expect(requiredFreelancerCountries({ qual_countries: ['Germany'] })).toEqual(['germany']);
+    expect(requiredFreelancerCountries({ qual_countries: ['United States', 'Philippines'] })).toEqual(['united states', 'philippines']);
+    expect(requiredFreelancerCountries({ qual_countries: null })).toBeNull();
+    expect(requiredFreelancerCountries({ qual_countries: [] })).toBeNull();
+    expect(requiredFreelancerCountries({ title: 'Klaviyo flows' })).toBeNull();
+  });
+  it('reads a required Upwork location and ignores a preference or a search hit without the field', () => {
+    expect(requiredFreelancerCountries({ preferred_locations: { location_required: true, countries: ['United States'] } })).toEqual(us);
+    expect(requiredFreelancerCountries({ preferred_qualifications: { countries: ['United States'], locationCheckRequired: false } })).toBeNull();
+    expect(requiredFreelancerCountries({ qualifications: { countries: ['United States'] } })).toBeNull();
+    expect(requiredFreelancerCountries({ marketplaceJobPosting: { content: { description: 'Klaviyo flows' }, qualifications: { locationCheckRequired: true, countries: [{ name: 'Canada' }] } } })).toEqual(['canada']);
+    expect(requiredFreelancerCountries({ marketplaceJobPosting: { content: { description: 'Klaviyo flows' } } })).toBeNull();
+    expect(requiredFreelancerCountries({ marketplaceJobPosting: { qualifications: { locationCheckRequired: true, countries: [] } } })).toBeNull();
+  });
+  it('skips a non-empty list that leaves the configured country out, and keeps every other case', () => {
+    expect(freelancerLocationMismatch('Philippines', [us])).toBe(LOCATION_NOTE);
+    expect(freelancerLocationMismatch('Germany', [us])).toBe(LOCATION_NOTE);
+    expect(freelancerLocationMismatch('Philippines', [['philippines']])).toBeNull();
+    expect(freelancerLocationMismatch('Germany', [['germany']])).toBeNull();
+    expect(freelancerLocationMismatch('Philippines', [['united states', 'philippines']])).toBeNull();
+    expect(freelancerLocationMismatch('USA', [us])).toBeNull();
+    expect(freelancerLocationMismatch('', [us])).toBeNull();
+    expect(freelancerLocationMismatch(null, [us])).toBeNull();
+    expect(freelancerLocationMismatch('Philippines', [null, []])).toBeNull();
+  });
+  it('keeps location fields that were already on a search hit', () => {
+    expect(locationFields({ qual_countries: ['United States'], title: 'Klaviyo' })).toEqual({ qual_countries: ['United States'] });
+    expect(locationFields({ marketplaceJobPosting: { qualifications: { locationCheckRequired: true, countries: ['Canada'] } } })?.qualifications).toEqual({ locationCheckRequired: true, countries: ['Canada'] });
+    expect(locationFields({ title: 'Klaviyo' })).toBeNull();
+  });
+});
 
 describe('unknown client countries', () => {
   it.each([undefined, '', '   ', 'unknown', ' Unknown '])('keeps an otherwise matching job with country %j', country => {

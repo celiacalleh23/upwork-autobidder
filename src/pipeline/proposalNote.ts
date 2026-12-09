@@ -1,3 +1,5 @@
+import { LOCATION_NOTE } from './filters';
+
 // The dashboard shows a note only for a real failure: one short sentence, marked as an error.
 // Missing-data text, screening holds, and the old snapshot boilerplate are hidden at read time, including rows already stored.
 
@@ -16,6 +18,9 @@ const REAL = /upwork refused|upwork asked|account warning|job is closed|no longe
 
 export function displayNote(input: NoteInput): DisplayNote {
   const text = (input.error ?? '').replace(/\s+/g, ' ').trim();
+  if (text === LOCATION_NOTE || /limited to freelancers in other locations|restricted to freelancers in specific locations|your location isn'?t eligible/i.test(text)) {
+    return { text: LOCATION_NOTE, error: false };
+  }
   if (/^The send stopped before it reached Upwork\.?$/.test(text)) return { text: 'The send stopped before it reached Upwork.', error: false };
   if (!text || HIDDEN.test(text) || !REAL.test(text)) return { text: null, error: false };
   const sentence = text.split(/(?<=[.!?])\s/)[0] ?? text;

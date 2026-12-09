@@ -5,7 +5,7 @@ import { isAccountWarning, McpError, McpJobAccessError, type McpClient } from '.
 import { copyForJob, deleteCopy, LoomAuthError, markLoomError } from '../loom';
 import { findKey, upworkClient } from '../oauth';
 import { independentDrafts, loadSettings, loadState, patchState, type Env, type Settings, type State } from '../settings';
-import { cannotApply, CLOSED_REASON, connectsOverLimit, evaluateJob, stripUntrusted } from './filters';
+import { cannotApply, CLOSED_REASON, connectsOverLimit, evaluateJob, freelancerLocationMismatch, requiredFreelancerCountries, stripUntrusted } from './filters';
 import { jobAnalysis } from './analysis';
 import { assembleLetter, BIDDER_HOURLY_USD, checkAnswers, checkLetter, checkOpening, cleanScreeningAnswer, computeBid, FIXED_ESTIMATE_USD, metaLanguageIn, repairFirstPerson, repairOpening, swapLoomLink, thirdPersonIn, titleOnlyOpeningProblem, type Answer } from './letter';
 import { createPreview, FIXED_DEFAULTS } from './preview';
@@ -83,6 +83,7 @@ interface Details {
   description: string; connectsCost: number | null; connectsBalance: number | null; canApply: boolean | null; applied: boolean;
   title: string | null; jobType: 'fixed' | 'hourly' | null; budget: string | null; country: string | null;
   verification: string | null; proposalCount: number | null; postedAt: string | null;
+  restrictedCountries: string[] | null;
 }
 const money = (v: unknown) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n.toFixed(2) : null; };
 export function readJobPosting(r: unknown): Pick<Details, 'title' | 'jobType' | 'budget' | 'country'> {
@@ -117,6 +118,7 @@ export async function jobDetails(client: McpClient, state: State, id: string): P
     proposalCount: finiteNumber(findKey(r, 'proposal_count')),
     postedAt: postingDate(findKey(r, 'published_date') ?? findKey(r, 'publishedDateTime') ?? findKey(r, 'created_date')),
     canApply: typeof can === 'boolean' ? can : null, applied: findKey(r, 'applied') === true, ...readJobPosting(r),
+    restrictedCountries: requiredFreelancerCountries(r),
   };
 }
 
@@ -131,9 +133,16 @@ async function setJob(env: Env, id: string, status: string, reason: string, sc: 
 
 type Outcome = 'queued' | 'lowScore' | 'filtered' | 'errors';
 
-async function processJob(env: Env, client: McpClient, state: State, s: Settings, who: Who, job: JobRow, invited: Set<string>, lease: string): Promise<Outcome> {
+async function processJob(env: Env, client: McpClient, state: State, s: Settings, who: Who, job: JobRow, invited: Set<string>, lease: string, accountCountry: string | null): Promise<Outcome> {
   if (invited.has(job.id)) { await setJob(env, job.id, 'filtered', 'Invited: answer the invitation on Upwork'); return 'filtered'; }
   const d = await jobDetails(client, state, job.id);
+  const stored = await loadSnapshot(env, job.id);
+  let savedCountries: string[] | null = null;
+  if (stored?.rawPayload) {
+    try { savedCountries = requiredFreelancerCountries(JSON.parse(stored.rawPayload)); } catch { /* an unreadable payload is not a restriction */ }
+  }
+  const locationBlock = freelancerLocationMismatch(accountCountry, [savedCountries, d.restrictedCountries]);
+  if (locationBlock) { await setJob(env, job.id, 'filtered', locationBlock); return 'filtered'; }
   job = { ...job, title: d.title ?? job.title, job_type: d.jobType ?? job.job_type, budget: d.budget ?? job.budget, client_country: d.country ?? job.client_country, posted_at: d.postedAt ?? job.posted_at };
   await env.DB.prepare('UPDATE jobs SET title = ?, job_type = ?, budget = ?, client_country = ?, posted_at = ? WHERE id = ?')
     .bind(job.title, job.job_type, job.budget, job.client_country, job.posted_at, job.id).run();
@@ -280,7 +289,7 @@ async function loadReadyDraft(env: Env, jobId: string): Promise<ReadyDraft | nul
   } catch { return null; }
 }
 
-async function draftFromSnapshot(env: Env, state: State, s: Settings, who: Who, job: JobRow, lease: string): Promise<Outcome> {
+async function draftFromSnapshot(env: Env, state: State, s: Settings, who: Who, job: JobRow, lease: string, accountCountry: string | null): Promise<Outcome> {
   // A committed proposal is not generated again. This also heals a job left matched after the insert landed.
   if (await env.DB.prepare('SELECT 1 AS n FROM proposals WHERE job_id = ?').bind(job.id).first()) {
     await env.DB.prepare("UPDATE jobs SET status = 'proposed' WHERE id = ? AND status = 'matched'").bind(job.id).run();
@@ -288,6 +297,10 @@ async function draftFromSnapshot(env: Env, state: State, s: Settings, who: Who, 
   }
   const snap = await loadSnapshot(env, job.id);
   if (!snap) { await setJob(env, job.id, 'error', 'Held: no saved public snapshot. Independent drafts do not call Upwork.'); return 'errors'; }
+  let savedCountries: string[] | null = null;
+  try { savedCountries = requiredFreelancerCountries(JSON.parse(snap.rawPayload)); } catch { /* an unreadable payload is not a restriction */ }
+  const locationBlock = freelancerLocationMismatch(accountCountry, [savedCountries]);
+  if (locationBlock) { await setJob(env, job.id, 'filtered', locationBlock); return 'filtered'; }
   const n = snap.normalized;
   const stored = await env.DB.prepare('SELECT normalized FROM job_snapshots WHERE job_id = ?').bind(job.id).first<{ normalized: string }>();
   const storedFault = stored ? (JSON.parse(stored.normalized) as { budgetFault?: string | null }).budgetFault : null;
@@ -453,7 +466,7 @@ export async function runIndependentWriter(env: Env): Promise<WriteSummary | nul
       }
       await putKv(env, tryKey, String(tries));
       try {
-        summary[await draftFromSnapshot(env, state, s, who, job, lease)]++;
+        summary[await draftFromSnapshot(env, state, s, who, job, lease, s.freelancerCountry)]++;
         await delKv(env, tryKey);
       } catch (e) {
         await delKv(env, tryKey);
@@ -529,7 +542,7 @@ export async function runWriter(env: Env): Promise<WriteSummary | null> {
       }
       await putKv(env, tryKey, String(tries));
       try {
-        summary[await processJob(env, client, state, s, who, job, invited, lease)]++;
+        summary[await processJob(env, client, state, s, who, job, invited, lease, s.freelancerCountry)]++;
         await delKv(env, tryKey);
         await clearThrottle(env);
       } catch (e) {

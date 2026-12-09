@@ -1,6 +1,7 @@
 import { acquireLease, getKv, leaseHeld, ownsLease, putKv, releaseLease } from '../kv';
 import { findKey, scanConnection, upworkClient, type UpworkPurpose } from '../oauth';
 import { loadSettings, loadState, patchState, type Env } from '../settings';
+import { locationFields } from './filters';
 import { addJob, jobUrl } from './jobs';
 
 export const discoveryDue = (minute: number) => minute % 15 === 0;
@@ -53,6 +54,7 @@ export function discoveryJob(value: unknown, now = Date.now()) {
     proposalsTier: publicText(j.proposals_tier),
     client: j.client && typeof j.client === 'object' && !Array.isArray(j.client) ? j.client as Record<string, unknown> : undefined,
     skills: Array.isArray(j.skills) ? j.skills : undefined,
+    location: locationFields(j) ?? undefined,
   };
 }
 

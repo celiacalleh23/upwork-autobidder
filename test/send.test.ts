@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { isAccountWarning, McpAuthError, McpError, McpToolError, throttleWait } from '../src/mcp';
-import { alertAction, classifyFailure, connectsGate, FRESH_JOB_DETAILS_MS, isJobClosedOrMissing, jobDetailsAreFresh, lookupRetryDelayMs, readConfirm, sendGate } from '../src/pipeline/sendRules';
+import { alertAction, classifyFailure, connectsGate, FRESH_JOB_DETAILS_MS, isJobClosedOrMissing, isLocationIneligible, jobDetailsAreFresh, lookupRetryDelayMs, readConfirm, sendGate } from '../src/pipeline/sendRules';
 import { DEFAULT_SETTINGS, DEFAULT_STATE, validateSettings, type Settings, type State } from '../src/settings';
 
 // Siv's settings (BUILD_PLAN §11a): 24/7, no caps, 5 min apart, no floor, sending switched on.
@@ -75,6 +75,12 @@ describe('classifyFailure', () => {
     expect(throttleWait(new McpToolError(restricted))).toBeNull(); // never waited out and retried
     expect(isAccountWarning('Upwork find_jobs: {"error_code":"SENSITIVE_RATE_LIMIT_EXCEEDED","reason":"Rate limit exceeded for this tool. Wait about 5 seconds before retrying"}')).toBe(false);
     expect(isAccountWarning('Upwork manage_proposals: This job is no longer accepting proposals')).toBe(false);
+    const location = 'Upwork confirm_preview: {"error_code":"CLIENT","reason":"This job is restricted to freelancers in specific locations and your location isn\'t eligible"}';
+    expect(isLocationIneligible(new McpToolError(location))).toBe(true);
+    expect(isAccountWarning(location)).toBe(false);
+    expect(classifyFailure(new McpToolError(location))).toBe('refused');
+    expect(isLocationIneligible(new McpToolError(restricted))).toBe(false);
+    expect(isLocationIneligible(new Error("This job is restricted to freelancers in specific locations and your location isn't eligible"))).toBe(true);
     expect(classifyFailure(new McpToolError('Upwork confirm_preview: This action requires explicit user confirmation in the Upwork app'))).toBe('needs_confirmation');
   });
   it('treats a retryable UPSTREAM lookup as transient, and a closed job as a refusal', () => {
@@ -145,6 +151,8 @@ describe('alertAction', () => {
 
 describe('minimum sending gap setting', () => {
   it('accepts three minutes and preserves higher configured gaps', () => {
+    expect(validateSettings(DEFAULT_SETTINGS).freelancerCountry).toBe('');
+    expect(validateSettings({ ...DEFAULT_SETTINGS, freelancerCountry: ' Philippines ' }).freelancerCountry).toBe('Philippines');
     expect(validateSettings(s({}, { gapMinutes: 3 })).caps.gapMinutes).toBe(3);
     expect(validateSettings(s({}, { gapMinutes: 10 })).caps.gapMinutes).toBe(10);
     expect(() => validateSettings(s({}, { gapMinutes: 2 }))).toThrow('Minimum gap');

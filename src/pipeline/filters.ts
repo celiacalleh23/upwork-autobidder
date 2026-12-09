@@ -113,6 +113,88 @@ export function cannotApply(canApply: boolean | null, cost: number | null, balan
 export const CLOSED_REASON = 'Job closed on Upwork (no longer takes proposals)';
 export const reopenable = (reason: string | null) => !!reason && REOPENABLE.some((p) => reason.startsWith(p));
 
+// Shown on a filtered job and on a proposal Upwork refused for this reason. Neutral: not a send error.
+export const LOCATION_NOTE = 'This job is limited to freelancers in other locations.';
+
+const asRecord = (v: unknown): Record<string, unknown> | null =>
+  v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, unknown> : null;
+
+function countryNames(v: unknown): string[] {
+  const items = Array.isArray(v) ? v : typeof v === 'string' ? [v] : [];
+  const names: string[] = [];
+  for (const item of items) {
+    const direct = typeof item === 'string' || typeof item === 'number' ? String(item) : null;
+    const o = asRecord(item);
+    const nested = asRecord(o?.country);
+    const named = direct ?? (typeof o?.name === 'string' ? o.name : null)
+      ?? (typeof o?.countryName === 'string' ? o.countryName : null)
+      ?? (typeof o?.country === 'string' ? o.country : null)
+      ?? (typeof nested?.name === 'string' ? nested.name : null);
+    const country = normalizeCountry(named ?? undefined);
+    if (country) names.push(country);
+  }
+  return names;
+}
+
+const locationRequired = (o: Record<string, unknown>) =>
+  o.location_required === true || o.locationRequired === true
+  || o.locationCheckRequired === true || o.location_check_required === true
+  || o.localCheckRequired === true;
+
+// Applicant countries, when the payload names them. Null when the list is missing or empty:
+// those jobs are open, and a missing field never blocks a send.
+// Hyperbach stores this as qual_countries. Upwork search results do not include it. A job read
+// that is already in hand may carry the same restriction as preferred_locations or qualifications
+// with a required-location flag; a preference without that flag is not a restriction.
+export function requiredFreelancerCountries(raw: unknown): string[] | null {
+  const src = asRecord(raw);
+  if (!src) return null;
+  if ('qual_countries' in src) {
+    const list = countryNames(src.qual_countries);
+    return list.length ? list : null;
+  }
+  const posting = asRecord(src.marketplaceJobPosting) ?? asRecord(asRecord(src.data)?.marketplaceJobPosting);
+  const blocks = [
+    src.preferred_locations, src.preferredLocations,
+    src.qualifications, src.preferred_qualifications, src.preferredQualifications,
+    posting?.qualifications, posting?.preferred_qualifications, posting?.preferredQualifications,
+    posting?.preferred_locations, posting?.preferredLocations,
+  ];
+  for (const block of blocks) {
+    const o = asRecord(block);
+    if (!o || !locationRequired(o)) continue;
+    const list = countryNames(o.countries ?? o.qual_countries);
+    if (list.length) return list;
+  }
+  return null;
+}
+
+// Skip only when a non-empty country list leaves the configured country out.
+// An unset freelancer country never blocks a send.
+export function freelancerLocationMismatch(accountCountry: string | null | undefined, lists: Array<string[] | null | undefined>): string | null {
+  const home = normalizeCountry(accountCountry ?? undefined);
+  if (!home) return null;
+  for (const list of lists) {
+    if (list?.length && !list.some((c) => normalizeCountry(c) === home)) return LOCATION_NOTE;
+  }
+  return null;
+}
+
+// Fields already on a search hit or feed row. Copied onto the stored payload; no extra fetch.
+export function locationFields(raw: unknown): Record<string, unknown> | null {
+  const src = asRecord(raw);
+  if (!src) return null;
+  const posting = asRecord(src.marketplaceJobPosting);
+  const picked: Record<string, unknown> = {};
+  for (const key of ['qual_countries', 'preferred_locations', 'preferredLocations', 'qualifications', 'preferred_qualifications', 'preferredQualifications'] as const) {
+    if (src[key] !== undefined) picked[key] = src[key];
+  }
+  if (posting?.qualifications !== undefined && picked.qualifications === undefined) picked.qualifications = posting.qualifications;
+  if (posting?.preferred_locations !== undefined && picked.preferred_locations === undefined) picked.preferred_locations = posting.preferred_locations;
+  if (posting?.preferred_qualifications !== undefined && picked.preferred_qualifications === undefined) picked.preferred_qualifications = posting.preferred_qualifications;
+  return Object.keys(picked).length ? picked : null;
+}
+
 export function evaluateJob(job: UpworkJob, s: Settings, invitedJobIds: Set<string>, policy?: { allowMissingVerification?: boolean }): Verdict {
   const title = stripUntrusted(job.title);
   const body = stripUntrusted(job.description || job.description_snippet);

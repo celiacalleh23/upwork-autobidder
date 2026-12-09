@@ -91,6 +91,15 @@ export function isJobClosedOrMissing(e: unknown): boolean {
 // How to treat an error from create or confirm. Only an answer from Upwork itself (a tool error) counts as a definite
 // refusal; dropped connections, timeouts and 5xx are ambiguous because the proposal may have gone through.
 // A retryable UPSTREAM tool error is transient: Upwork did not accept or reject the request.
+// Upwork's confirm answer when the client limited the job to places this account is not in.
+// The same CLIENT code is also used for an account-wide search restriction, so the sentence has to match.
+export function isLocationIneligible(e: unknown): boolean {
+  const msg = e instanceof Error ? e.message : String(e);
+  if (!/restricted to freelancers in specific locations|your location isn'?t eligible/i.test(msg)) return false;
+  const code = toolErrorDetail(msg)?.error_code?.toUpperCase();
+  return code === undefined || code === 'CLIENT';
+}
+
 export function classifyFailure(e: unknown): FailureKind {
   const msg = e instanceof Error ? e.message : String(e);
   if (isAccountWarning(msg)) return 'warning';
