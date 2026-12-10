@@ -1,4 +1,5 @@
 import type { Env } from './settings';
+import { publicMcpResult, redactString, type PublicMcpResult } from './pipeline/mcpResult';
 import { permitFindJobs, permitSearch, permitUpworkCall, permitJobRead, recordUpworkError } from './upworkPace';
 
 // Minimal MCP client over Streamable HTTP: initialize → notifications/initialized → tools/list / tools/call.
@@ -8,9 +9,13 @@ const PROTOCOL_VERSION = '2025-06-18';
 export class McpAuthError extends Error {}
 export class McpError extends Error {}
 // The tool ran and answered with an error (isError): Upwork gave a definite answer, unlike a dropped connection or 5xx.
-export class McpToolError extends McpError {}
+export class McpToolError extends McpError {
+  constructor(message: string, public readonly mcpResult: PublicMcpResult | null = null) { super(message); }
+}
 export class McpJobAccessError extends McpToolError {
-  constructor(message: string, public readonly context: { jobId: string; orgUid: string; reason: string; traceId: string | null }) { super(message); }
+  constructor(message: string, public readonly context: { jobId: string; orgUid: string; reason: string; traceId: string | null }, mcpResult: PublicMcpResult | null = null) {
+    super(message, mcpResult);
+  }
 }
 
 
@@ -55,6 +60,8 @@ export function parseSse(body: string): unknown[] {
 
 export class McpClient {
   confirmGuard?: () => Promise<void>;
+  // Set by the sender so manage_proposals and confirm_preview responses can be logged whole. Other callers leave it unset.
+  observe?: (tool: string, result: ToolResult) => void;
   private sessionId: string | null = null;
   private protocol = PROTOCOL_VERSION;
   private nextId = 1;
@@ -161,9 +168,13 @@ export class McpClient {
 
   private async callToolOnce(name: string, args: object): Promise<unknown> {
     const r = (await this.request('tools/call', { name, arguments: args })) as ToolResult;
+    try { this.observe?.(name, r); }
+    catch (err) { console.error('mcp observe failed', err instanceof Error ? err.message.slice(0, 200) : 'error'); }
     const text = (r.content ?? []).filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n');
     if (r.isError) {
-      const message = `Upwork ${name.replace(/^.*__/, '')}: ${text.slice(0, 300) || 'error'}`;
+      const safeText = redactString(text);
+      const message = `Upwork ${name.replace(/^.*__/, '')}: ${safeText.slice(0, 300) || 'error'}`;
+      const mcpResult = publicMcpResult(name, r);
       const input = args as { action?: string; org_uid?: string; params?: { id?: string } };
       let detail: { error_code?: unknown; reason?: unknown; trace_id?: unknown } | null = null;
       try { detail = JSON.parse(text); } catch { /* unstructured errors keep normal handling */ }
@@ -173,9 +184,9 @@ export class McpClient {
         throw new McpJobAccessError(message, {
           jobId: String(input.params?.id ?? '').slice(0, 64), orgUid: String(input.org_uid ?? '').slice(0, 100),
           reason: detail.reason.slice(0, 600), traceId: typeof detail.trace_id === 'string' ? detail.trace_id.slice(0, 100) : null,
-        });
+        }, mcpResult);
       }
-      throw new McpToolError(message);
+      throw new McpToolError(message, mcpResult);
     }
     if (r.structuredContent !== undefined) return r.structuredContent;
     try { return JSON.parse(text); } catch { return text; }

@@ -147,6 +147,9 @@ td .err{display:block; font-size:12.5px; color:var(--bad-fg); margin-top:3px}
 .note.bad{color:var(--bad-fg)}
 .note.quiet{color:var(--muted)}
 .st-cell{display:flex; flex-wrap:wrap; align-items:center; gap:6px}
+details.mcp-details{flex-basis:100%}
+details.mcp-details summary{cursor:pointer; font-size:12.5px; color:var(--muted)}
+pre.mcp-result{white-space:pre-wrap; word-break:break-word; max-height:240px; overflow:auto; margin:6px 0 0; font-size:12px; color:var(--muted); font-family:var(--font-mono)}
 .st-cell .err, .st-cell .note{flex-basis:100%; margin-top:0}
 
 /* Settings */
@@ -783,6 +786,7 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
       p.answers && p.answers.length ? h('details', { class: 'small' }, h('summary', { text: `Screening answers (${p.answers.length})` }),
         ...p.answers.map((a) => h('p', { style: 'margin:8px 0 0' }, h('b', { text: a.question }), h('br'), a.answer))) : null,
       p.note ? h('p', { class: p.note_error ? 'small note bad' : 'small note neutral', style: 'margin:0', text: p.note }) : null,
+      mcpDetails(p.mcp_result),
       h('div', { class: 'card-foot' },
         h('div', { class: 'loom' },
           h('span', { 'aria-hidden': 'true', text: '▶' }),
@@ -843,8 +847,17 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
         r.boost_connects ? h('span', { class: 'chip pink', title: 'Boosted: Upwork charges the bid only if the proposal lands in a paid spot', text: `Boosted · ${r.boost_connects} Connects` }) : null,
         !r.boost_connects && r.boost_note && !/missing/i.test(r.boost_note) ? h('span', { class: 'small muted', text: `Not boosted: ${r.boost_note}` }) : null,
         r.note ? h('span', { class: r.note_error ? 'note bad' : 'note neutral', text: r.note }) : null,
+        mcpDetails(r.mcp_result),
+        r.status === 'failed' && r.retried_at ? h('span', { class: 'sub-time', style: 'flex-basis:100%', text: 'Retried once' }) : null,
         r.approved_at && via ? h('span', { class: 'sub-time', style: 'flex-basis:100%', text: `approved ${when(r.approved_at)} ${via}` }) : null,
         r.status === 'skipped' && r.skipped_at ? h('span', { class: 'sub-time', style: 'flex-basis:100%', text: skippedLine(r.skipped_at, r.skipped_by) }) : null);
+      if (r.status === 'failed' && !r.retried_at && !(r.upwork_proposal_id && String(r.upwork_proposal_id).trim())) {
+        stBox.append(h('button', { type: 'button', class: 'btn', text: 'Retry once', onclick: async () => {
+          if (!confirm('Retry this failed proposal once? It sends on the next check and cannot be retried again.')) return;
+          try { await api(`/api/proposals/${r.id}/retry`, { method: 'POST' }); toast('Approved again. It sends on the next check.'); refresh(); }
+          catch (e) { toast(e.message, true); }
+        } }));
+      }
       if (r.status === 'unknown') {
         const resolve = async (outcome) => {
           const question = outcome === 'submitted' ? 'Have you checked Upwork and confirmed that this proposal was submitted?'
@@ -880,6 +893,13 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
   }
 
   // "Why this job": points for and against (facts from the job and scores, plus Claude's notes on the work).
+  function mcpDetails(raw) {
+    if (!raw) return null;
+    let pretty = String(raw);
+    try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch { /* show the stored text */ }
+    return h('details', { class: 'mcp-details' }, h('summary', { text: 'Upwork response' }), h('pre', { class: 'mcp-result', text: pretty }));
+  }
+
   function whyBox(a) {
     if (!a || (!a.pros.length && !a.cons.length)) return null;
     const col = (title, items, cls) => h('div', {}, h('h4', { text: title }),

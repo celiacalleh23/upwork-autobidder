@@ -2,7 +2,7 @@ import { dayStartUtc } from '../api';
 import { autoSendWait } from './pace';
 import { emailConfigured, sendEmail } from '../email';
 import { acquireLease, delKv, getKv, leaseHeld, putKv, releaseLease, ownsLease } from '../kv';
-import { McpJobAccessError, type McpClient } from '../mcp';
+import { McpJobAccessError, McpToolError, type McpClient, type ToolResult } from '../mcp';
 import { findKey, upworkClient } from '../oauth';
 import { loadSettings, loadState, parseSettingsSnapshot, patchState, reportEmails, type Env, type Settings, type State } from '../settings';
 import { cannotApply, CLOSED_REASON, connectsOverLimit } from './filters';
@@ -11,6 +11,7 @@ import { checkAnswers, checkLetter, cleanScreeningAnswer, metaLanguageIn, repair
 import { loadTrackRecord, profileForClaude } from './profile';
 import { loadSnapshot } from './snapshot';
 import { createPreview } from './preview';
+import { isProposalSendTool, publicMcpResult, traceIdOf, type PublicMcpResult } from './mcpResult';
 import { alertAction, boostBid, boostSkipReason, boostReasonText, classifyFailure, connectsGate, isBoostRefusal, isJobClosedOrMissing, jobDetailsAreFresh, JOB_LOOKUP_ATTEMPTS, lookupRetryDelayMs, readConfirm, sendGate, finiteNumber } from './sendRules';
 import { invitedJobIds, jobDetails } from './write';
 import { clearThrottle, heldByUpwork, isThrottle, noteThrottle, pauseForWarning, pendingUpworkWait, recordUpworkError, slowDownNote, UpworkBusy } from '../upworkPace';
@@ -104,11 +105,27 @@ async function lastRefusedJobId(env: Env): Promise<string> {
 interface Row {
   id: number; job_id: string; title: string; job_type: string | null; cover_letter: string; bid: number | null;
   approved_at: string | null; approved_via: string | null; settings_snapshot: string | null;
-  create_params: string; score: number | null; submitted_at: string | null;
+  create_params: string; score: number | null; submitted_at: string | null; retried_at: string | null;
 }
 export interface SendSummary { sent: number; note: string | null }
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e)).slice(0, 300);
+
+function logSendTool(proposalId: number, tool: string, result: ToolResult, retry: boolean): PublicMcpResult | null {
+  if (!isProposalSendTool(tool)) return null;
+  const record = publicMcpResult(tool, result);
+  console.log(JSON.stringify({
+    msg: 'upwork send response', trace_id: traceIdOf(record), proposal_id: proposalId,
+    tool: record.tool, ok: !record.isError, retry, result: record,
+  }));
+  return record;
+}
+
+async function storeSendMcpError(env: Env, id: number, e: unknown): Promise<void> {
+  if (!(e instanceof McpToolError) || !e.mcpResult?.isError) return;
+  if (!isProposalSendTool(e.mcpResult.tool)) return;
+  await setProposal(env, id, { mcp_result: JSON.stringify(e.mcpResult) });
+}
 const sql = (d: Date) => d.toISOString().slice(0, 19).replace('T', ' ');
 
 async function setNote(env: Env, note: string | null) {
@@ -202,7 +219,7 @@ async function verifyUnknown(env: Env, client: McpClient, state: State) {
       .some(id => typeof id === 'string' && id.replace(/^~02/, '') === p.job_id));
     if (!hit) continue; // Absence on a partial or changing list is never proof that nothing was submitted.
     const id = findKey(hit, 'proposalId') ?? findKey(hit, 'id');
-    await setProposal(env, p.id, { status: 'submitted', upwork_proposal_id: id === undefined ? null : String(id), error: 'Confirmed on Upwork after an unclear answer' });
+    await setProposal(env, p.id, { status: 'submitted', upwork_proposal_id: id === undefined ? null : String(id), error: 'Confirmed on Upwork after an unclear answer', mcp_result: null });
     if (p.submitted_at) {
       const current = await loadState(env);
       const at = `${p.submitted_at.replace(' ', 'T')}Z`;
@@ -301,7 +318,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
   }
   const fixedOk = live.fixedPriceTermsAcknowledged ? 1 : 0;
   const refusedJob = await lastRefusedJobId(env);
-  const cols = 'p.id, p.job_id, p.title, p.job_type, p.cover_letter, p.bid, p.create_params, p.score, p.submitted_at, p.approved_at, p.approved_via, p.settings_snapshot';
+  const cols = 'p.id, p.job_id, p.title, p.job_type, p.cover_letter, p.bid, p.create_params, p.score, p.submitted_at, p.approved_at, p.approved_via, p.settings_snapshot, p.retried_at';
   const manualRow = await env.DB.prepare(
     `SELECT ${cols}
      FROM proposals p WHERE p.status = 'approved' AND p.approved_via = 'dashboard' AND p.is_example = 0
@@ -342,6 +359,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
   }
   const summary: SendSummary = { sent: 0, note: gate ?? (row ? null : 'Nothing approved to send.') };
   let confirmAttempted = false;
+  let latestSendResult: PublicMcpResult | null = null;
   let stallId: number | null = null;
   let previewStored = false;
   try {
@@ -375,6 +393,13 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       }
     }
     const client = await upworkClient(env);
+    if (row) {
+      const retry = !!row.retried_at;
+      client.observe = (tool, result) => {
+        const record = logSendTool(row.id, tool, result, retry);
+        if (record) latestSendResult = record;
+      };
+    }
     if (hasUnknown) await verifyUnknown(env, client, state);
     if (!row || gate) return summary;
     if (held) { summary.note = state.senderNote; return summary; }
@@ -510,6 +535,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       }
     } catch (e) {
       // Nothing was sent at the preview step, so the proposal can go back to approved.
+      await storeSendMcpError(env, row.id, e);
       const kind = classifyFailure(e);
       if (kind === 'transient') return await scheduleTransientRetry(env, row, summary, PREP_EXHAUSTED, PREP_RETRY_NOTE);
       // JOB_IS_NO_LONGER_AVAILABLE lands here: the proposal is closed and is not retried.
@@ -583,6 +609,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       };
       r = await client.callTool(tool, { action: 'confirm', org_uid: state.upwork.orgUid, params: { type: 'proposal', preview_id: previewId } });
     } catch (e) {
+      await storeSendMcpError(env, row.id, e);
       const notSent = (e as { notSent?: boolean }).notSent === true;
       if (notSent) {
         await setProposal(env, row.id, { status: 'pending', submitted_at: null, approved_at: null, approved_via: null, settings_snapshot: null, error: errText(e) });
@@ -630,6 +657,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       await markSubmitted(env, row.id, attemptAt, proposalId, finalCost, boost);
     }
     const out = readConfirm(r);
+    if (!proposalId && !out.ok && latestSendResult) await setProposal(env, row.id, { mcp_result: JSON.stringify(latestSendResult) });
     if (proposalId) {
       if (boostRefusals) await delKv(env, boostKey);
       await clearThrottle(env);
@@ -672,7 +700,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       else await countError(env, s, out.message);
       return summary;
     }
-    await setProposal(env, row.id, { status: 'submitted', submitted_at: attemptAt, upwork_proposal_id: out.proposalId, connects: finalCost, boost_connects: boost, error: null });
+    await setProposal(env, row.id, { status: 'submitted', submitted_at: attemptAt, upwork_proposal_id: out.proposalId, connects: finalCost, boost_connects: boost, error: null, mcp_result: null });
     if (boostRefusals) await delKv(env, boostKey);
     await clearThrottle(env);
     summary.sent = 1; summary.note = `last proposal sent at ${new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: s.caps.timezone })}${boost ? ` (boosted, bid ${boost} Connects)` : ''}`;
@@ -682,6 +710,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
     await env.DB.prepare("INSERT INTO runs (finished_at, submitted, note) VALUES (datetime('now'), 1, ?)").bind(summary.note).run();
     return summary;
   } catch (e) {
+    if (row) await storeSendMcpError(env, row.id, e).catch(() => undefined);
     // A real Upwork slow-down keeps Upwork's own clock. It must not start a second timer that outlasts it and
     // then refreshes itself, or one refused job open blocks every other approval.
     // A job opened too quickly is this slow-down when Upwork names it as a job-access refusal.

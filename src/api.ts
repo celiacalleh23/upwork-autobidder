@@ -19,6 +19,7 @@ import { loadTrackRecord, profileForClaude, syncTrackRecord } from './pipeline/p
 import { loadLocalAccount, resolveRange } from './pipeline/stats';
 import { sendDailyReport } from './pipeline/report';
 import { displayNote } from './pipeline/proposalNote';
+import { traceIdOf } from './pipeline/mcpResult';
 import { dayStartUtc, loadMonthConnects, loadTodayConnects } from './pipeline/connectsReport';
 export { dayStartUtc };
 const json = (data: unknown, status = 200) =>
@@ -26,7 +27,7 @@ const json = (data: unknown, status = 200) =>
 const fail = (message: string, status = 400) => json({ error: message }, status);
 
 const PROPOSAL_COLS = `id, job_id, title, url, job_type, budget, client_country, keywords, cover_letter, bid, loom_url,
-  connects, boost_connects, score, status, upwork_proposal_id, error, is_example, created_at, submitted_at, create_params, approved_at, approved_via,
+  connects, boost_connects, score, status, upwork_proposal_id, error, mcp_result, retried_at, is_example, created_at, submitted_at, create_params, approved_at, approved_via,
   skipped_at, skipped_by,
   (SELECT json_extract(value, '$.note') FROM kv WHERE key = 'boost:decision:' || proposals.id) AS boost_note,
   (SELECT reason FROM jobs WHERE jobs.id = proposals.job_id) AS score_reason,
@@ -38,6 +39,7 @@ interface ProposalRow {
   id: number; job_id: string; title: string; url: string | null; job_type: string | null; budget: string | null;
   client_country: string | null; keywords: string | null; cover_letter: string; bid: number | null; loom_url: string | null;
   connects: number | null; boost_connects: number | null; boost_note: string | null; score: number | null; status: string; upwork_proposal_id: string | null; error: string | null;
+  mcp_result: string | null; retried_at: string | null;
   is_example: number; created_at: string; submitted_at: string | null; create_params: string | null; score_reason: string | null; analysis: string | null;
   posted_at: string | null; found_at: string | null; approved_at: string | null; approved_via: string | null;
   skipped_at: string | null; skipped_by: string | null;
@@ -70,6 +72,7 @@ const shape = ({ create_params, analysis, ...r }: ProposalRow) => ({
   found_at: toIso(r.found_at),
   approved_at: toIso(r.approved_at),
   skipped_at: toIso(r.skipped_at),
+  retried_at: toIso(r.retried_at),
 });
 const safeList = (s: string | null): string[] => {
   try { const v = JSON.parse(s ?? '[]'); return Array.isArray(v) ? v.map(String) : []; } catch { return []; }
@@ -287,7 +290,7 @@ export async function handleApi(req: Request, env: Env, path: string, ctx?: Pick
       return r.ok ? json(r) : fail(r.reason);
     }
 
-    const m = path.match(/^\/api\/proposals\/(\d+)(?:\/(approve|skip|unapprove|refresh-questions|resolve-unknown))?$/);
+    const m = path.match(/^\/api\/proposals\/(\d+)(?:\/(approve|skip|unapprove|refresh-questions|resolve-unknown|retry))?$/);
     if (m) {
       const id = Number(m[1]);
       const action = m[2];
@@ -356,6 +359,20 @@ export async function handleApi(req: Request, env: Env, path: string, ctx?: Pick
           .bind(letter, bid, JSON.stringify(params), id, stored.create_params).run();
         if (!r.meta.changes) return fail('This proposal is no longer waiting for review', 409);
         return json({ ok: true });
+      }
+      if (method === 'POST' && action === 'retry') {
+        const row = await env.DB.prepare('SELECT status, upwork_proposal_id, retried_at, mcp_result, error FROM proposals WHERE id = ?').bind(id)
+          .first<{ status: string; upwork_proposal_id: string | null; retried_at: string | null; mcp_result: string | null; error: string | null }>();
+        if (!row || row.status !== 'failed') return fail('Only a failed proposal can be retried', 409);
+        if (row.upwork_proposal_id && row.upwork_proposal_id.trim()) return fail('This proposal already has an Upwork id', 409);
+        if (row.retried_at) return fail('This proposal was already retried once', 409);
+        console.log(JSON.stringify({ msg: 'proposal retry', proposal_id: id, trace_id: traceIdOf(row.mcp_result) ?? traceIdOf(row.error) }));
+        const updated = await env.DB.prepare(
+          `UPDATE proposals SET status = 'approved', preview_id = NULL, preview_expires = NULL, error = NULL, mcp_result = NULL, retried_at = datetime('now')
+           WHERE id = ? AND status = 'failed' AND retried_at IS NULL AND (upwork_proposal_id IS NULL OR length(trim(upwork_proposal_id)) = 0)`,
+        ).bind(id).run();
+        if (!updated.meta.changes) return fail('This proposal can no longer be retried', 409);
+        return json({ ok: true, status: 'approved' });
       }
       if (method === 'POST' && action === 'approve') {
         const proposal = await env.DB.prepare("SELECT job_id, cover_letter, job_type, bid, create_params FROM proposals WHERE id = ? AND status = 'pending'").bind(id).first<{ job_id: string; cover_letter: string; job_type: string | null; bid: number | null; create_params: string }>();

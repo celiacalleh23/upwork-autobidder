@@ -55,6 +55,8 @@ CREATE TABLE IF NOT EXISTS proposals (
   status TEXT NOT NULL,              -- pending | submitting | submitted | failed | skipped | unknown
   upwork_proposal_id TEXT,
   error TEXT,
+  mcp_result TEXT,                   -- full redacted MCP content + structuredContent when a send tool errors
+  retried_at TEXT,                   -- set by Retry once; a failed proposal can be retried only once
   is_example INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   submitted_at TEXT,

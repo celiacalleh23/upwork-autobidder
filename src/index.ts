@@ -58,6 +58,7 @@ const ADDED_COLUMNS: [table: string, column: string, type: string][] = [
   ['proposals', 'settings_snapshot', 'TEXT'],
   ['proposals', 'boost_connects', 'INTEGER'],
   ['proposals', 'skipped_at', 'TEXT'], ['proposals', 'skipped_by', 'TEXT'],
+  ['proposals', 'mcp_result', 'TEXT'], ['proposals', 'retried_at', 'TEXT'],
   ['jobs', 'skills', 'TEXT'],
 ];
 

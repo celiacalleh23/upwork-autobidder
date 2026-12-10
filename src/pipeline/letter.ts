@@ -146,8 +146,11 @@ const NAME_ONLY = /^(?:rafaela eguiguren|rafaela|rafa)[.!]?$/i;
 const SELF_NAME = '\\b(?:Rafaela(?:\\s+Eguiguren)?|Rafa)(?!@)';
 
 // The closing name is the one place the letter may say Rafa. Everything above it is the voice of the letter.
+// "Talk soon," through the end is the sign-off even when a certification line follows the name.
 export function letterBody(text: string): string {
   const lines = text.split('\n');
+  const talk = lines.findIndex((line) => /^talk soon\b/i.test(line.trim()));
+  if (talk >= 0) return lines.slice(0, talk).join('\n');
   let end = lines.length;
   while (end > 0 && !lines[end - 1].trim()) end--;
   if (end === 0) return text;
@@ -166,23 +169,40 @@ function letterSignOff(text: string): string {
   return body === text ? '' : text.slice(body.length);
 }
 
-// "Rafa would", "Rafa has", "Rafaela's", "Rafa will". A sign-off, or "I'm Rafa", is not third person.
+const INTRO_NAME = () => new RegExp(`\\b(?:I['’]?m|I am|my name is)\\s+${SELF_NAME}\\b`, 'gi');
+
+// Hold http(s) links and "I'm Rafa" so a later name replacement cannot see them. Restored after the edit.
+function holdFixed(body: string): { masked: string; restore: (value: string) => string } {
+  const saved: string[] = [];
+  const hold = (match: string) => {
+    saved.push(match);
+    return `\u0000${saved.length - 1}\u0000`;
+  };
+  const masked = body.replace(/https?:\/\/[^\s]+/gi, hold).replace(INTRO_NAME(), hold);
+  return {
+    masked,
+    restore: (value: string) => value.replace(/\u0000(\d+)\u0000/g, (_match, index: string) => saved[Number(index)] ?? ''),
+  };
+}
+
+function masksKept(masked: string, cleaned: string): boolean {
+  return [...masked.matchAll(/\u0000(\d+)\u0000/g)].every((match) => cleaned.includes(`\u0000${match[1]}\u0000`));
+}
+
+// "Rafa would", "Rafa has", "Rafaela's", "Rafa will". A sign-off, a link, or "I'm Rafa" is not third person.
 export function thirdPersonIn(text: string): string | null {
-  const body = letterBody(text).replace(new RegExp(`\\b(?:I['’]?m|I am|my name is)\\s+${SELF_NAME}\\b`, 'gi'), '');
+  const body = letterBody(text).replace(/https?:\/\/[^\s]+/gi, ' ').replace(INTRO_NAME(), '');
   return new RegExp(`${SELF_NAME}(?:['’]s)?\\b`, 'i').test(body) ? 'third person' : null;
 }
 
 const VERB_AS_I: Record<string, string> = { has: 'have', is: 'am', does: 'do' };
 
-// Local repair used when the model rewrite is missing or still talks about Rafa. It never drops the sign-off.
+// Local repair used when the model rewrite is missing or still talks about Rafa.
+// Links and the sign-off are masked first and put back after, so they are never rewritten.
 export function toFirstPerson(text: string): string {
   const signOff = letterSignOff(text);
-  let body = letterBody(text);
-  const kept: string[] = [];
-  body = body.replace(new RegExp(`\\b(?:I['’]?m|I am|my name is)\\s+${SELF_NAME}\\b`, 'gi'), (match) => {
-    kept.push(match);
-    return `\u0000${kept.length - 1}\u0000`;
-  });
+  const { masked, restore } = holdFixed(letterBody(text));
+  let body = masked;
   body = body.replace(new RegExp(`${SELF_NAME}['’]s\\b`, 'gi'), 'my');
   body = body.replace(new RegExp(`${SELF_NAME}\\b(\\s+)(would|will|can|could|should|might|may|has|had|is|was|does|did)\\b`, 'gi'), (_match, space: string, verb: string) => {
     const lower = verb.toLowerCase();
@@ -191,20 +211,25 @@ export function toFirstPerson(text: string): string {
     return `I${space}${cased}`;
   });
   body = body.replace(new RegExp(`${SELF_NAME}\\b`, 'gi'), 'I');
-  body = body.replace(/\u0000(\d+)\u0000/g, (_match, index: string) => kept[Number(index)]);
   body = body.replace(/\bI has\b/g, 'I have').replace(/\bI is\b/g, 'I am').replace(/\bI does\b/g, 'I do');
-  return `${body}${signOff}`;
+  return `${restore(body)}${signOff}`;
 }
 
 export const FIRST_PERSON_PROBLEM = 'third-person references to Rafa (for example "Rafa would" or "Rafaela\'s"). Rewrite those to first person (I, me, my). Leave a sign-off that is only her name.';
 
 // Same shape as the internal-wording rewrite: ask once, then repair locally. A failed rewrite does not hold the send.
+// The model only sees the voice of the letter. Links and the Talk soon sign-off are masked, then restored.
 export async function repairFirstPerson(text: string, rewrite?: (text: string, problem: string) => Promise<string>): Promise<string> {
   if (!thirdPersonIn(text)) return text;
   if (rewrite) {
+    const signOff = letterSignOff(text);
+    const { masked, restore } = holdFixed(letterBody(text));
     try {
-      const cleaned = (await rewrite(text, FIRST_PERSON_PROBLEM))?.trim();
-      if (cleaned && !thirdPersonIn(cleaned)) return cleaned;
+      const cleaned = (await rewrite(masked, FIRST_PERSON_PROBLEM))?.trim();
+      if (cleaned && masksKept(masked, cleaned)) {
+        const restored = `${restore(cleaned)}${signOff}`;
+        if (!thirdPersonIn(restored)) return restored;
+      }
     } catch { /* the local repair still sends */ }
   }
   return toFirstPerson(text);

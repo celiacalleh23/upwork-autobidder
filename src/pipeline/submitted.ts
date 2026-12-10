@@ -35,7 +35,7 @@ export async function markSubmitted(
   env: Env, id: number, submittedAt: string, proposalId: string, connects: number | null, boost: number | null,
 ): Promise<void> {
   await env.DB.prepare(
-    `UPDATE proposals SET status = 'submitted', submitted_at = ?, upwork_proposal_id = ?, connects = ?, boost_connects = ?, error = NULL WHERE id = ?`,
+    `UPDATE proposals SET status = 'submitted', submitted_at = ?, upwork_proposal_id = ?, connects = ?, boost_connects = ?, error = NULL, mcp_result = NULL WHERE id = ?`,
   ).bind(submittedAt, proposalId, connects, boost, id).run();
 }
 
@@ -79,7 +79,7 @@ export async function requeueNeverConfirmed(env: Env): Promise<void> {
 // `submitting` row into `unknown`, and again when the activity log is read.
 export async function recoverSubmittedRows(env: Env): Promise<void> {
   await env.DB.prepare(
-    `UPDATE proposals SET status = 'submitted', submitted_at = COALESCE(submitted_at, datetime('now')), error = NULL
+    `UPDATE proposals SET status = 'submitted', submitted_at = COALESCE(submitted_at, datetime('now')), error = NULL, mcp_result = NULL
      WHERE status IN ('submitting', 'sending')
        AND upwork_proposal_id IS NOT NULL AND length(trim(upwork_proposal_id)) > 0`,
   ).run();

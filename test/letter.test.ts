@@ -227,6 +227,45 @@ describe('first person', () => {
     expect(thirdPersonIn(repaired)).toBeNull();
     expect(await repairFirstPerson(signed, async () => { throw new Error('rewrite failed'); })).toBe(repaired);
   });
+  it('keeps links, the Talk soon sign-off, and "I\'m Rafa", and still rewrites a third-person sentence', async () => {
+    const samples = 'https://gamma.app/docs/Rafa-Email-Design-Samples-t4tjgljjfjmu5ad';
+    const stories = 'https://gamma.app/docs/Rafa-Client-Video-Testimonials-xp68qnga87ay14x';
+    const plain = 'http://example.com/Rafa-notes';
+    const signOff = 'Talk soon,\n\nRafa\nKlaviyo Master Certified Partner';
+    const letter = `Hi there,\n\nI'm Rafa and I build flows.\n\nSo Rafa would start with the welcome flow.\n\nSamples: ${samples}\n\nStories: ${stories}\n\nNotes: ${plain}\n\n${signOff}`;
+    const local = toFirstPerson(letter);
+    expect(local).toContain("I'm Rafa and I build flows.");
+    expect(local).toContain('So I would start with the welcome flow.');
+    expect(local).not.toContain('Rafa would');
+    expect(local).toContain(samples);
+    expect(local).toContain(stories);
+    expect(local).toContain(plain);
+    expect(local.endsWith(signOff)).toBe(true);
+    expect(local).not.toContain('/I-');
+    expect(thirdPersonIn(local)).toBeNull();
+    const safe = `I'm Rafa and I build flows.\n\n${samples}\n\n${signOff}`;
+    expect(thirdPersonIn(safe)).toBeNull();
+    expect(toFirstPerson(safe)).toBe(safe);
+    let seen = '';
+    const repaired = await repairFirstPerson(letter, async (text) => {
+      seen = text;
+      return text.replace(/\bRafa(?:ela)?(?:\s+Eguiguren)?\b/g, 'I');
+    });
+    expect(seen).not.toContain('gamma.app');
+    expect(seen).not.toContain('example.com');
+    expect(seen).not.toContain('Talk soon');
+    expect(seen).not.toContain("I'm Rafa");
+    expect(seen).toContain('Rafa would');
+    expect(repaired).toContain('So I would start with the welcome flow.');
+    expect(repaired).toContain("I'm Rafa and I build flows.");
+    expect(repaired).toContain(samples);
+    expect(repaired).toContain(stories);
+    expect(repaired).toContain(plain);
+    expect(repaired).toContain(signOff);
+    expect(repaired).not.toContain('/I-');
+    expect(repaired).not.toMatch(/Talk soon,\n\nI\b/);
+    expect(await repairFirstPerson(safe, async () => 'I broke the links')).toBe(safe);
+  });
   it('tells the letter and the screening answers to speak as Rafa', () => {
     const src = readFileSync(new URL('../src/claude.ts', import.meta.url), 'utf8');
     const opening = src.slice(src.indexOf('export async function writeOpening'), src.indexOf('export async function rewriteLetter'));
