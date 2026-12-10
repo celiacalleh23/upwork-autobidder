@@ -12,7 +12,7 @@ import { loadTrackRecord, profileForClaude } from './profile';
 import { loadSnapshot } from './snapshot';
 import { createPreview } from './preview';
 import { isProposalSendTool, publicMcpResult, traceIdOf, type PublicMcpResult } from './mcpResult';
-import { alertAction, boostBid, boostSkipReason, boostReasonText, classifyFailure, connectsGate, isBoostRefusal, isJobClosedOrMissing, jobDetailsAreFresh, JOB_LOOKUP_ATTEMPTS, lookupRetryDelayMs, readConfirm, sendGate, finiteNumber } from './sendRules';
+import { alertAction, boostBid, boostSkipReason, boostReasonText, classifyFailure, connectsGate, isBoostRefusal, isImmediateAccountPause, isJobClosedOrMissing, isRetryableJobSendError, isTerminalJobError, jobDetailsAreFresh, JOB_LOOKUP_ATTEMPTS, lookupRetryDelayMs, readConfirm, sendGate, finiteNumber } from './sendRules';
 import { invitedJobIds, jobDetails } from './write';
 import { clearThrottle, heldByUpwork, isThrottle, noteThrottle, pauseForWarning, pendingUpworkWait, recordUpworkError, slowDownNote, UpworkBusy } from '../upworkPace';
 import { clearStall, confirmProposalId, markStallOpen, markSubmitted, recoverSubmittedRows, requeueNeverConfirmed } from './submitted';
@@ -33,6 +33,8 @@ const JOB_LOOKUP_RETRY_NOTE = "Couldn't re-check the job on Upwork; retrying lat
 const PREP_EXHAUSTED = "Couldn't finish preparing the proposal on Upwork (temporary error). Approve again to retry.";
 const PREP_RETRY_NOTE = 'Temporary Upwork error before sending; retrying later.';
 const lookupKey = (id: number) => `send:jobLookup:${id}`;
+// How many times this proposal has failed a send. Cleared when it is sent, given up on, or retried from the dashboard.
+export const jobSendFailKey = (id: number) => `send:jobFails:${id}`;
 const detailsKey = (jobId: string) => `job:detailsAt:${jobId}`;
 const stampJobDetails = (env: Env, jobId: string, when = new Date().toISOString()) => putKv(env, detailsKey(jobId), when);
 
@@ -284,12 +286,40 @@ async function ensureSendSettings(env: Env, row: Row, live: Settings): Promise<S
 const withSending = (base: Settings, enabled: boolean): Settings =>
   base.sendingEnabled === enabled ? base : { ...base, sendingEnabled: enabled };
 
-async function countError(env: Env, s: Settings, reason: string) {
+async function pauseForAccount(env: Env, reason: string) {
+  await patchState(env, {
+    paused: true,
+    pausedReason: `Paused: Upwork account or sign-in error while sending. ${reason.slice(0, 240)}`,
+  });
+}
+
+// Job-specific errors count once per job toward the global pause. Repeats stay on that proposal until
+// stopAfterJobErrors, then it is failed and the queue moves on. Account and sign-in errors pause immediately.
+async function countError(env: Env, s: Settings, row: { id: number; job_id: string }, reason: string): Promise<{ giveUp: boolean; account: boolean; attempts: number }> {
+  const kind = classifyFailure(new Error(reason));
+  if (kind === 'warning') {
+    await pauseForWarning(env, 'sending', reason);
+    return { giveUp: false, account: true, attempts: 0 };
+  }
+  if (isImmediateAccountPause(reason)) {
+    await pauseForAccount(env, reason);
+    return { giveUp: false, account: true, attempts: 0 };
+  }
+  if (kind === 'throttle') return { giveUp: false, account: false, attempts: 0 };
+  const prev = Number(await getKv(env, jobSendFailKey(row.id)));
+  const attempts = (Number.isFinite(prev) && prev > 0 ? prev : 0) + 1;
+  await putKv(env, jobSendFailKey(row.id), String(attempts));
   const st = await loadState(env);
-  const n = st.consecutiveErrors + 1;
-  await patchState(env, n >= s.caps.stopAfterErrors
-    ? { consecutiveErrors: n, paused: true, pausedReason: `${n} errors in a row while sending. Last: ${reason}` }
-    : { consecutiveErrors: n });
+  const sameJob = st.lastErrorJobId === row.job_id;
+  const n = sameJob ? st.consecutiveErrors : st.consecutiveErrors + 1;
+  const pause = n >= s.caps.stopAfterErrors;
+  const giveUp = attempts >= s.caps.stopAfterJobErrors;
+  const last = reason.slice(0, 240);
+  await patchState(env, pause
+    ? { consecutiveErrors: n, lastErrorJobId: row.job_id, paused: true, pausedReason: `${n} send errors in a row on different jobs. Last: ${last}` }
+    : { consecutiveErrors: n, lastErrorJobId: row.job_id });
+  if (giveUp) await delKv(env, jobSendFailKey(row.id));
+  return { giveUp, account: false, attempts };
 }
 
 export async function runSender(env: Env): Promise<SendSummary | null> {
@@ -534,22 +564,39 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
         summary.note = 'A proposal needs review: ' + violation; return summary;
       }
     } catch (e) {
-      // Nothing was sent at the preview step, so the proposal can go back to approved.
+      // Nothing was sent at the preview step, so a job-specific failure can be retried or failed without blocking the queue.
       await storeSendMcpError(env, row.id, e);
+      const msg = errText(e);
       const kind = classifyFailure(e);
       if (kind === 'transient') return await scheduleTransientRetry(env, row, summary, PREP_EXHAUSTED, PREP_RETRY_NOTE);
-      // JOB_IS_NO_LONGER_AVAILABLE lands here: the proposal is closed and is not retried.
-      if (kind === 'refused') { await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${errText(e)}` }); return summary; }
-      await setProposal(env, row.id, { status: 'approved', submitted_at: null });
       if (isSendSlowdown(e) || kind === 'throttle') {
+        await setProposal(env, row.id, { status: 'approved', submitted_at: null });
         if (e instanceof McpJobAccessError || kind === 'throttle') await recordUpworkError(env, e).catch(() => undefined);
-        if (kind === 'throttle') await noteThrottle(env, 'sending', errText(e));
+        if (kind === 'throttle') await noteThrottle(env, 'sending', msg);
         summary.note = await rateLimitNote(env, s); return summary;
       }
-      await holdRetries(env);
-      if (kind === 'warning') await pauseForWarning(env, 'sending', errText(e));
-      else await countError(env, s, errText(e));
-      summary.note = `Preview failed: ${errText(e)}`; return summary;
+      if (kind === 'warning') {
+        await setProposal(env, row.id, { status: 'approved', submitted_at: null });
+        await pauseForWarning(env, 'sending', msg);
+        summary.note = `Preview failed: ${msg}`; return summary;
+      }
+      // A closed job or a real refusal is finished. Payment-terms and other job-specific errors are not.
+      if (!isImmediateAccountPause(msg) && (isTerminalJobError(msg) || (kind === 'refused' && !isRetryableJobSendError(msg, kind)))) {
+        await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${msg}` });
+        summary.note = `Upwork refused a proposal: ${msg}`; return summary;
+      }
+      const noted = await countError(env, s, row, msg);
+      if (noted.account) {
+        await setProposal(env, row.id, { status: 'approved', submitted_at: null, error: msg });
+        summary.note = `Paused: ${msg}`; return summary;
+      }
+      if (noted.giveUp) {
+        // mcp_result was stored above and is left in place. Retry once can approve this row again.
+        await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: msg });
+        summary.note = `Stopped retrying this job after ${noted.attempts} errors. ${msg}`; return summary;
+      }
+      await setProposal(env, row.id, { status: 'approved', submitted_at: null, error: msg });
+      summary.note = `This job failed (${noted.attempts} of ${s.caps.stopAfterJobErrors}): ${msg}`; return summary;
     }
 
     // Claim only once the preview exists. A cancelled run before this point leaves the row approved.
@@ -615,9 +662,16 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
         await setProposal(env, row.id, { status: 'pending', submitted_at: null, approved_at: null, approved_via: null, settings_snapshot: null, error: errText(e) });
         summary.note = errText(e); return summary;
       }
+      if (isImmediateAccountPause(errText(e))) {
+        // Confirm may have reached Upwork. Do not send it again; pause the account instead.
+        await setProposal(env, row.id, { status: 'unknown', submitted_at: attemptAt, boost_connects: boost, error: `Unclear answer from Upwork (${errText(e)}); checking, not resending` });
+        await countError(env, s, row, errText(e));
+        summary.note = `Paused: ${errText(e)}`;
+        return summary;
+      }
       if (isJobClosedOrMissing(e)) {
         await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${errText(e)}` });
-        await countError(env, s, errText(e));
+        await countError(env, s, row, errText(e));
         summary.note = `Upwork refused a proposal: ${errText(e)}`;
         return summary;
       }
@@ -631,7 +685,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       if (kind === 'refused' && boost && isBoostRefusal(errText(e))) return await boostRefused(errText(e));
       if (kind === 'refused') {
         await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${errText(e)}` });
-        await countError(env, s, errText(e));
+        await countError(env, s, row, errText(e));
         summary.note = `Upwork refused a proposal: ${errText(e)}`;
         return summary;
       }
@@ -647,7 +701,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       }
       // Timeout, dropped connection, 5xx, or a retryable upstream error: it may have gone through. Never resend.
       await setProposal(env, row.id, { status: 'unknown', submitted_at: attemptAt, boost_connects: boost, error: `Unclear answer from Upwork (${errText(e)}); checking, not resending` });
-      await countError(env, s, errText(e));
+      await countError(env, s, row, errText(e));
       summary.note = 'Unclear answer from Upwork; checking before anything else is sent.';
       return summary;
     }
@@ -663,15 +717,24 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       await clearThrottle(env);
       summary.sent = 1; summary.note = `last proposal sent at ${new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: s.caps.timezone })}${boost ? ` (boosted, bid ${boost} Connects)` : ''}`;
       const after = await readBalance(client, state).catch(() => null) ?? (balance !== null && finalCost !== null ? balance - finalCost - (boost ?? 0) : null);
-      await patchState(env, { lastSendAt: new Date().toISOString(), consecutiveErrors: 0, ...(after !== null ? { connectsBalance: after } : {}) });
+      await delKv(env, jobSendFailKey(row.id));
+      await patchState(env, { lastSendAt: new Date().toISOString(), consecutiveErrors: 0, lastErrorJobId: null, ...(after !== null ? { connectsBalance: after } : {}) });
       await checkConnectsAlert(env, after);
       await env.DB.prepare("INSERT INTO runs (finished_at, submitted, note) VALUES (datetime('now'), 1, ?)").bind(summary.note).run();
       return summary;
     }
     if (!out.ok) {
+      if (isImmediateAccountPause(out.message)) {
+        await setProposal(env, row.id, out.uncertain
+          ? { status: 'unknown', submitted_at: attemptAt, boost_connects: boost, error: `Unclear answer from Upwork (${out.message}); checking, not resending` }
+          : { status: 'approved', submitted_at: null, error: out.message });
+        await countError(env, s, row, out.message);
+        summary.note = `Paused: ${out.message}`;
+        return summary;
+      }
       if (isJobClosedOrMissing(new Error(out.message))) {
         await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${out.message}` });
-        await countError(env, s, out.message);
+        await countError(env, s, row, out.message);
         summary.note = `Upwork refused a proposal: ${out.message}`;
         return summary;
       }
@@ -697,7 +760,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${out.message}` });
       summary.note = `Upwork refused a proposal: ${out.message}`;
       if (kind === 'warning') await pauseForWarning(env, 'sending', out.message);
-      else await countError(env, s, out.message);
+      else await countError(env, s, row, out.message);
       return summary;
     }
     await setProposal(env, row.id, { status: 'submitted', submitted_at: attemptAt, upwork_proposal_id: out.proposalId, connects: finalCost, boost_connects: boost, error: null, mcp_result: null });
@@ -705,12 +768,22 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
     await clearThrottle(env);
     summary.sent = 1; summary.note = `last proposal sent at ${new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: s.caps.timezone })}${boost ? ` (boosted, bid ${boost} Connects)` : ''}`;
     const after = await readBalance(client, state).catch(() => null) ?? (balance !== null && finalCost !== null ? balance - finalCost - (boost ?? 0) : null);
-    await patchState(env, { lastSendAt: new Date().toISOString(), consecutiveErrors: 0, ...(after !== null ? { connectsBalance: after } : {}) });
+    await delKv(env, jobSendFailKey(row.id));
+    await patchState(env, { lastSendAt: new Date().toISOString(), consecutiveErrors: 0, lastErrorJobId: null, ...(after !== null ? { connectsBalance: after } : {}) });
     await checkConnectsAlert(env, after);
     await env.DB.prepare("INSERT INTO runs (finished_at, submitted, note) VALUES (datetime('now'), 1, ?)").bind(summary.note).run();
     return summary;
   } catch (e) {
     if (row) await storeSendMcpError(env, row.id, e).catch(() => undefined);
+    const msg = errText(e);
+    if (isImmediateAccountPause(msg) && !isSendSlowdown(e)) {
+      await pauseForAccount(env, msg);
+      summary.note = `Paused: ${msg}`;
+      if (row && !confirmAttempted) await setProposal(env, row.id, { status: 'approved', submitted_at: null, error: msg });
+      else if (row && confirmAttempted) await env.DB.prepare("UPDATE proposals SET status = 'unknown', error = ? WHERE id = ? AND status = 'submitting'")
+        .bind(`Unclear answer from Upwork (${msg}); checking, not resending`, row.id).run();
+      return summary;
+    }
     // A real Upwork slow-down keeps Upwork's own clock. It must not start a second timer that outlasts it and
     // then refreshes itself, or one refused job open blocks every other approval.
     // A job opened too quickly is this slow-down when Upwork names it as a job-access refusal.

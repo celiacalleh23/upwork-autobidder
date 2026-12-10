@@ -23,5 +23,7 @@ describe('displayNote', () => {
     expect(displayNote({ error: lookup, status: 'failed' })).toEqual({ text: "Couldn't re-check the job on Upwork (temporary lookup error).", error: true });
     const wording = 'Not sent: the letter contains internal wording.';
     expect(displayNote({ error: wording, status: 'pending' })).toEqual({ text: wording, error: true });
+    const terms = "Upwork manage_proposals: Could not read this job's payment terms";
+    expect(displayNote({ error: terms, status: 'failed' })).toEqual({ text: terms, error: true });
   });
 });

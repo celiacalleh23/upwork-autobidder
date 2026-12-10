@@ -176,7 +176,7 @@ Work in small commits. Run `npm run typecheck` (and tests) before every push, be
 - **Ambiguous** (timeout, 5xx, network): `unknown`; never resend; verify next run with `list_freelancer_proposals`.
 - **Needs user confirmation** (permission refused): set `mode = 'review'`, put the proposal back to `approved`, flag the dashboard and email Siv. Also **pause** (built Oct 23): retrying would hit the same refusal every 5 minutes.
 - **Rate limit / account warning / 429:** pause with the reason.
-- **Errors:** `consecutiveErrors++`; at `stopAfterErrors`, pause with the reason.
+- **Errors:** a job-specific send error (for example "Could not read this job's payment terms") is retried up to `stopAfterJobErrors` (default 3). The proposal is then `failed`, with its error text and `mcp_result` kept, and the queue moves on. Repeats of that job count once toward `consecutiveErrors`. `stopAfterErrors` pauses only after that many consecutive errors on different jobs. An account or sign-in error (expired or invalid token, unauthorized, forbidden, suspended, connects exhausted) pauses immediately. A successful send sets `consecutiveErrors` back to 0.
 - **Auto mode:** new proposals go straight to `approved`; the same sender and caps apply.
 - **Accept:** in Review, approving 3 proposals sends them one at a time, ≥ 5 min apart, inside active hours, each visible as Submitted in the log and on Upwork.
 

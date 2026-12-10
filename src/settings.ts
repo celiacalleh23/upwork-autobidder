@@ -57,6 +57,7 @@ export interface Settings {
     boostMinScore: number;    // only proposals with at least this match score
     boostMaxConnects: number; // never bid more than this per job
     stopAfterErrors: number;
+    stopAfterJobErrors: number; // give up on one proposal after this many send errors; does not pause bidding
   };
   scanEveryMinutes: number;
   maxNewJobsPerRun: number;   // jobs scored and written per cron run (M4)
@@ -76,6 +77,7 @@ export interface State {
   connectsBalance: number | null;
   lastScanAt: string | null;
   consecutiveErrors: number;
+  lastErrorJobId: string | null; // job that last counted toward consecutiveErrors; repeats of it do not count again
   upwork: {
     connected: boolean;
     account: string | null;
@@ -133,6 +135,7 @@ export const DEFAULT_SETTINGS: Settings = {
     boostMinScore: 75,
     boostMaxConnects: 20,
     stopAfterErrors: 3,
+    stopAfterJobErrors: 3,
   },
   scanEveryMinutes: 5,
   maxNewJobsPerRun: 3,
@@ -150,6 +153,7 @@ export const DEFAULT_STATE: State = {
   connectsBalance: null,
   lastScanAt: null,
   consecutiveErrors: 0,
+  lastErrorJobId: null,
   upwork: { connected: false, account: null, orgUid: null, toolNames: {}, lastError: null, checkedAt: null },
   loom: { connected: false, lastError: null, checkedAt: null, expiresAt: null, renewedAt: null },
   lastRun: null,
@@ -344,6 +348,7 @@ export function validateSettings(input: unknown): Settings {
       boostMinScore: num(caps.boostMinScore, 0, 100, 'Boost: minimum match score'),
       boostMaxConnects: num(caps.boostMaxConnects, 1, 1000, 'Boost: max Connects per job'),
       stopAfterErrors: num(caps.stopAfterErrors, 1, 10, 'Stop after errors'),
+      stopAfterJobErrors: num(caps.stopAfterJobErrors, 1, 10, 'Give up on one job after'),
     },
     scanEveryMinutes: num(i.scanEveryMinutes, 5, 30, 'Scan interval'),
     maxNewJobsPerRun: num(i.maxNewJobsPerRun, 1, 5, 'Jobs per run'),

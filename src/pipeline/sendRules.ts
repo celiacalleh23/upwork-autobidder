@@ -104,6 +104,36 @@ export function classifyFailure(e: unknown): FailureKind {
   return 'ambiguous';
 }
 
+// Account-wide failures. A repeated job error must not be classified as one of these.
+const ACCOUNT_SEND_ERROR = /invalid[_ ]grant|\binvalid(?: access)? token\b|token (?:has )?expired|expired token|sign-in expired|refused the (?:saved )?sign-in|could not refresh the upwork sign-in|\bunauthori[sz]ed\b|\bforbidden\b|\b401\b|\b403\b|connects? (?:balance )?(?:are |is |has been )?(?:exhausted|depleted)|(?:out of|no more|not enough|insufficient) connects|\brate.?limit\b|too many requests|\b429\b|\bthrottled?\b/i;
+
+export function isAccountSendError(message: string): boolean {
+  return isAccountWarning(message) || ACCOUNT_SEND_ERROR.test(message);
+}
+
+// Pause on the first one. Warnings and Upwork's own rate-limit clock keep their existing handlers.
+export function isImmediateAccountPause(message: string): boolean {
+  if (!isAccountSendError(message)) return false;
+  const kind = classifyFailure(new Error(message));
+  return kind !== 'warning' && kind !== 'throttle';
+}
+
+// This job is done. Retrying it will not succeed, and it is not an account problem.
+export function isTerminalJobError(message: string): boolean {
+  if (isAccountSendError(message)) return false;
+  if (isJobClosedOrMissing(new Error(message))) return true;
+  return /already (?:submitted|applied)|duplicate proposal|\bnot eligible\b|cannot apply|can(?:not|'t) apply/i.test(message);
+}
+
+// A job-specific send error that may clear on a later try, such as unread payment terms.
+// Ambiguous preview failures are included so one job cannot fill the global pause by itself.
+export function isRetryableJobSendError(message: string, kind: FailureKind): boolean {
+  if (isAccountSendError(message) || isTerminalJobError(message)) return false;
+  if (kind === 'throttle' || kind === 'warning' || kind === 'transient') return false;
+  if (/could not read|payment terms|unable to (?:read|load|fetch)|couldn't read/i.test(message)) return true;
+  return kind === 'ambiguous' || kind === 'needs_confirmation';
+}
+
 // Job re-checks after a transient lookup failure. Three calls total, then stop.
 // The wait is at least two minutes plus up to a minute of jitter, so a later cron picks it up
 // instead of looping inside the request. A rate limit never uses this delay.

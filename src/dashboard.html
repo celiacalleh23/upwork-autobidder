@@ -476,7 +476,8 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
           <label class="check" for="boostOn"><input type="checkbox" id="boostOn"><span>Boost strong matches in Auto-submit and Review first</span></label>
           <input type="number" id="boostScore" min="0" max="100" aria-describedby="boostHint"><span class="hint" id="boostHint">Applies in both modes. Review-first proposals are boosted only after you approve them. Bids Upwork's recommended Connects for a top slot on the client's list. Upwork charges the bid only if the proposal lands in a paid slot.</span></div>
         <div class="field"><label for="boostMax">Boost: never bid more than (Connects per job)</label><input type="number" id="boostMax" min="1" max="1000"><span class="hint">If boosting is unavailable or exceeds your limits, the proposal is sent normally and the activity log shows why it was not boosted.</span></div>
-        <div class="field"><label for="stopErrors">Pause itself after this many errors in a row</label><input type="number" id="stopErrors" min="1" max="10"></div>
+        <div class="field"><label for="stopJobErrors">Give up on one job after this many send errors</label><input type="number" id="stopJobErrors" min="1" max="10"><span class="hint">That proposal is marked failed and the queue moves on. Retry once still works. This does not pause bidding.</span></div>
+        <div class="field"><label for="stopErrors">Pause after this many send errors on different jobs</label><input type="number" id="stopErrors" min="1" max="10"><span class="hint">Repeats on the same job count once. An expired token, unauthorized response, suspended account, or exhausted Connects pauses immediately.</span></div>
       </div>
       <p class="note info">Always on: one proposal per job, no contact details in letters, and an automatic pause at any rate-limit or account warning from Upwork.</p>
     </section>
@@ -1134,6 +1135,7 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
     $('sendOn').checked = s.sendingEnabled; $('fixedAck').checked = s.fixedPriceTermsAcknowledged;
     $('boostOn').checked = s.caps.boostInAuto; $('boostScore').value = s.caps.boostMinScore; $('boostMax').value = s.caps.boostMaxConnects;
     $('boostScore').disabled = $('boostMax').disabled = !s.caps.boostInAuto;
+    $('stopJobErrors').value = s.caps.stopAfterJobErrors;
     $('stopErrors').value = s.caps.stopAfterErrors;
     $('reportEmail').value = s.report.email;
     if (!$('reportHour').options.length) for (let hr = 0; hr < 24; hr++) $('reportHour').append(h('option', { value: String(hr), text: `${hr % 12 || 12}:00 ${hr < 12 ? 'AM' : 'PM'}` }));
@@ -1157,6 +1159,7 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
         activeStart: $('activeStart').value, activeEnd: $('activeEnd').value, timezone: $('timezone').value,
         connectsFloorEnabled: $('floorOn').checked, connectsFloor: Number($('floor').value), maxConnectsEnabled: $('maxConnectsOn').checked, maxConnectsPerJob: Number($('maxConnects').value),
         boostInAuto: $('boostOn').checked, boostMinScore: Number($('boostScore').value), boostMaxConnects: Number($('boostMax').value),
+        stopAfterJobErrors: Number($('stopJobErrors').value),
         stopAfterErrors: Number($('stopErrors').value),
       },
       maxNewJobsPerRun: settings ? settings.maxNewJobsPerRun : 3,
