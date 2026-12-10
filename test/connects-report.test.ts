@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { handleApi } from '../src/api';
 import { CONNECT_USD, buildMonthConnects, dayStartUtc, loadMonthConnects, monthStartUtc } from '../src/pipeline/connectsReport';
 import { DEFAULT_SETTINGS, saveSettings } from '../src/settings';
@@ -53,9 +53,15 @@ it('leaves a proposal from the previous month out of the report', async () => {
   expect(report.boosts).toEqual({ charges: 1, connects: 3 });
   expect(report.refunds).toEqual({ charges: 1, connects: 8 });
   expect(report.total.connects).toBe(11 + 3 - 8);
-  const res = await handleApi(new Request('https://local.invalid/api/connects-report'), e, '/api/connects-report');
-  expect(res.status).toBe(200);
-  expect((await res.json()).proposals.connects).toBe(11);
+  vi.useFakeTimers();
+  vi.setSystemTime(now);
+  try {
+    const res = await handleApi(new Request('https://local.invalid/api/connects-report'), e, '/api/connects-report');
+    expect(res.status).toBe(200);
+    expect((await res.json()).proposals.connects).toBe(11);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it('Connects spent today equals the table Today total and includes boosts', async () => {
