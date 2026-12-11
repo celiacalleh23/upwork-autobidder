@@ -218,6 +218,8 @@ it('answers a live question mismatch and confirms', async () => {
   s.sendingEnabled = true; s.caps.activeStart = s.caps.activeEnd = '00:00';
   s.letter = { template: 'Hi there,\n\nThe fixed letter.', opening: 'off', rules: '' };
   await saveSettings(e, s);
+  // Approval stored the earlier settings. The send uses that copy, so the 24/7 hours have to be on it.
+  e.sqlite.prepare('UPDATE proposals SET settings_snapshot = ? WHERE status = \'approved\'').run(JSON.stringify(s));
   let confirms = 0;
   vi.stubGlobal('fetch', async (_url: string, init: RequestInit) => {
     const m = JSON.parse(String(init.body));

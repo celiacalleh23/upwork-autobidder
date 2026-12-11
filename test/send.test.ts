@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { isAccountWarning, McpAuthError, McpError, McpToolError, throttleWait } from '../src/mcp';
-import { alertAction, classifyFailure, connectsGate, FRESH_JOB_DETAILS_MS, isJobClosedOrMissing, jobDetailsAreFresh, lookupRetryDelayMs, readConfirm, sendGate } from '../src/pipeline/sendRules';
+import { alertAction, classifyFailure, connectsGate, FRESH_JOB_DETAILS_MS, isAccountSendError, isImmediateAccountPause, isJobClosedOrMissing, isRetryableJobSendError, isTerminalJobError, jobDetailsAreFresh, lookupRetryDelayMs, paymentTermsRetryDelayMs, readConfirm, sendGate } from '../src/pipeline/sendRules';
 import { DEFAULT_SETTINGS, DEFAULT_STATE, validateSettings, type Settings, type State } from '../src/settings';
 
 // Siv's settings (BUILD_PLAN §11a): 24/7, no caps, 5 min apart, no floor, sending switched on.
@@ -97,6 +97,38 @@ describe('classifyFailure', () => {
     expect(isJobClosedOrMissing(gone)).toBe(true);
     expect(classifyFailure(new McpToolError('Upwork find_jobs: jobs are being opened too quickly'))).toBe('transient');
     expect(classifyFailure(new McpToolError('Upwork find_jobs: {"error_code":"PERMISSION","reason":"Jobs are being opened too quickly. Slow down."}'))).toBe('transient');
+  });
+});
+
+describe('send error scope', () => {
+  const terms = "Upwork manage_proposals: Could not read this job's payment terms";
+  it('treats payment terms as a retryable job error and auth or an empty Connects balance as an account pause', () => {
+    expect(isAccountSendError(terms)).toBe(false);
+    expect(isTerminalJobError(terms)).toBe(false);
+    expect(classifyFailure(new McpToolError(`${terms}. Try again. (trace_id abc)`))).toBe('payment_terms');
+    expect(isRetryableJobSendError(terms, 'payment_terms')).toBe(false);
+    expect(paymentTermsRetryDelayMs(1)).toBe(5 * 60_000);
+    expect(paymentTermsRetryDelayMs(2)).toBe(15 * 60_000);
+    expect(paymentTermsRetryDelayMs(3)).toBe(30 * 60_000);
+    expect(isImmediateAccountPause(terms)).toBe(false);
+    expect(isImmediateAccountPause('Upwork manage_proposals: unauthorized: invalid access token')).toBe(true);
+    expect(isImmediateAccountPause('Upwork refused the sign-in (401)')).toBe(true);
+    expect(isImmediateAccountPause('Upwork sign-in expired.')).toBe(true);
+    expect(isImmediateAccountPause('forbidden')).toBe(true);
+    expect(isImmediateAccountPause('Your Connects balance is exhausted')).toBe(true);
+    expect(isAccountSendError('Your account is suspended')).toBe(true);
+    expect(isImmediateAccountPause('Your account is suspended')).toBe(false);
+    expect(classifyFailure(new McpToolError('Your account is suspended'))).toBe('warning');
+    expect(isAccountSendError('429 Too Many Requests')).toBe(true);
+    expect(isImmediateAccountPause('429 Too Many Requests')).toBe(false);
+    expect(isTerminalJobError('You have already submitted a proposal to this job')).toBe(true);
+    expect(isRetryableJobSendError('You have already submitted a proposal to this job', 'refused')).toBe(false);
+    expect(isRetryableJobSendError('Upwork confirm_preview: upstream timeout, try again', 'ambiguous')).toBe(true);
+  });
+  it('accepts the per-job cap beside the global one', () => {
+    expect(validateSettings(s({}, { stopAfterJobErrors: 2, stopAfterErrors: 3 })).caps.stopAfterJobErrors).toBe(2);
+    expect(() => validateSettings(s({}, { stopAfterJobErrors: 0 }))).toThrow('Give up on one job after');
+    expect(() => validateSettings(s({}, { stopAfterJobErrors: 11 }))).toThrow('Give up on one job after');
   });
 });
 
