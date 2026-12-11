@@ -225,6 +225,7 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
 <div class="banner bad" id="pausedBanner" hidden><div class="banner-in"><span id="pausedText">Bidding is paused.</span><button type="button" class="btn" id="resumeInline">Resume bidding</button></div></div>
 <div class="banner warn" id="reviewBanner" hidden><div class="banner-in"><span id="reviewText"></span></div></div>
 <div class="banner warn" id="connectsBanner" hidden><div class="banner-in"><span id="connectsText"></span></div></div>
+<div class="banner warn" id="fixedTermsBanner" hidden><div class="banner-in"><span id="fixedTermsText">Fixed-price sends are on hold because Upwork can't read those payment terms. Hourly bids still go out.</span></div></div>
 <div class="banner info" id="exampleBanner" hidden><div class="banner-in"><span>You're looking at example proposals. Real ones appear here once Upwork is connected.</span><button type="button" class="btn" id="clearExamples">Remove examples</button></div></div>
 
 <main>
@@ -644,6 +645,9 @@ td details.why-td .why{margin-top:6px; grid-template-columns:1fr}
     const low = s.connectsAlertBelow && s.connectsBalance !== null && s.connectsBalance < s.connectsAlertBelow;
     $('connectsBanner').hidden = !low;
     $('connectsText').textContent = low ? `Connects are low: ${s.connectsBalance} left (alert below ${s.connectsAlertBelow}). Add Connects on Upwork to keep proposals going.` : '';
+    const termsHold = typeof s.fixedTermsHoldUntil === 'string' && Date.parse(s.fixedTermsHoldUntil) > Date.now();
+    $('fixedTermsBanner').hidden = !termsHold;
+    $('fixedTermsText').textContent = termsHold ? "Fixed-price sends are on hold: Upwork can't read those jobs' payment terms. Hourly bids still go out." : '';
     // senderNote is written by the last sender run; ignore a leftover "off" note once Sending is switched on.
     $('sendState').textContent = !s.sendingEnabled ? 'off' : (s.senderNote && !/^Sending is off/.test(s.senderNote) ? `on · ${s.senderNote}` : 'on');
     $('exampleBanner').hidden = !s.hasExamples;

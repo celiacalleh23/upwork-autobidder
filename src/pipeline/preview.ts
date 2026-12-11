@@ -32,6 +32,11 @@ export async function createPreview(
     const params = { job_reference: p.jobId, cover_letter: p.letter, charged_amount: p.bid, ...extra, ...(p.answers?.length ? { answers: p.answers } : {}), ...(p.boostConnects ? { boost_connects: p.boostConnects } : {}) };
     let r: unknown;
     try { r = await client.callTool(tool, { action: 'create', org_uid: state.upwork.orgUid, params }); } catch (e) {
+      if (/could not read this job'?s payment terms/i.test(errText(e))) {
+        const fields: Record<string, string> = {};
+        for (const [key, value] of Object.entries(params)) fields[key] = Array.isArray(value) ? 'array' : typeof value;
+        console.log(JSON.stringify({ msg: 'manage_proposals payment terms', job_id: p.jobId, fixed: p.fixed, params: fields }));
+      }
       if (attempt === 0 && /application_method|ai.?interview/i.test(errText(e))) { extra.application_method = 'cover_letter'; continue; }
       if (attempt === 0 && /payment_mode|estimated_duration/i.test(errText(e))) { Object.assign(extra, FIXED_DEFAULTS); continue; }
       throw e;

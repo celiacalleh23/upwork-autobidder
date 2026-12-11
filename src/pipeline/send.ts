@@ -12,7 +12,8 @@ import { loadTrackRecord, profileForClaude } from './profile';
 import { loadSnapshot } from './snapshot';
 import { createPreview } from './preview';
 import { isProposalSendTool, publicMcpResult, traceIdOf, type PublicMcpResult } from './mcpResult';
-import { alertAction, boostBid, boostSkipReason, boostReasonText, classifyFailure, connectsGate, isBoostRefusal, isImmediateAccountPause, isJobClosedOrMissing, isRetryableJobSendError, isTerminalJobError, jobDetailsAreFresh, JOB_LOOKUP_ATTEMPTS, lookupRetryDelayMs, readConfirm, sendGate, finiteNumber } from './sendRules';
+import { alertAction, boostBid, boostSkipReason, boostReasonText, classifyFailure, connectsGate, isBoostRefusal, isImmediateAccountPause, isJobClosedOrMissing, isRetryableJobSendError, isTerminalJobError, jobDetailsAreFresh, JOB_LOOKUP_ATTEMPTS, lookupRetryDelayMs, paymentTermsRetryDelayMs, readConfirm, sendGate, finiteNumber } from './sendRules';
+import { FIXED_TERMS_HOLD_NOTE, clearFixedTermsHold, fixedTermsHoldActive, loadFixedTerms, nextFixedTermsState, paymentTermsCoolingIds, paymentTermsNextKey, saveFixedTerms } from './fixedTerms';
 import { invitedJobIds, jobDetails } from './write';
 import { clearThrottle, heldByUpwork, isThrottle, noteThrottle, pauseForWarning, pendingUpworkWait, recordUpworkError, slowDownNote, UpworkBusy } from '../upworkPace';
 import { clearStall, confirmProposalId, markStallOpen, markSubmitted, recoverSubmittedRows, requeueNeverConfirmed } from './submitted';
@@ -305,7 +306,7 @@ async function countError(env: Env, s: Settings, row: { id: number; job_id: stri
     await pauseForAccount(env, reason);
     return { giveUp: false, account: true, attempts: 0 };
   }
-  if (kind === 'throttle') return { giveUp: false, account: false, attempts: 0 };
+  if (kind === 'throttle' || kind === 'payment_terms') return { giveUp: false, account: false, attempts: 0 };
   const prev = Number(await getKv(env, jobSendFailKey(row.id)));
   const attempts = (Number.isFinite(prev) && prev > 0 ? prev : 0) + 1;
   await putKv(env, jobSendFailKey(row.id), String(attempts));
@@ -320,6 +321,50 @@ async function countError(env: Env, s: Settings, row: { id: number; job_id: stri
     : { consecutiveErrors: n, lastErrorJobId: row.job_id });
   if (giveUp) await delKv(env, jobSendFailKey(row.id));
   return { giveUp, account: false, attempts };
+}
+
+async function noteHeldFixedProposals(env: Env) {
+  await env.DB.prepare(
+    `UPDATE proposals SET error = ? WHERE status = 'approved' AND job_type = 'fixed' AND is_example = 0 AND IFNULL(error, '') != ?`,
+  ).bind(FIXED_TERMS_HOLD_NOTE, FIXED_TERMS_HOLD_NOTE).run();
+}
+
+async function clearHeldFixedNotes(env: Env) {
+  await env.DB.prepare(
+    `UPDATE proposals SET error = NULL WHERE status = 'approved' AND job_type = 'fixed' AND error = ?`,
+  ).bind(FIXED_TERMS_HOLD_NOTE).run();
+}
+
+// This error does not increment consecutiveErrors. The same job waits 5, then 15, then 30 minutes,
+// and is failed after stopAfterJobErrors. Three different fixed jobs inside 24h hold every fixed send.
+async function notePaymentTerms(env: Env, s: Settings, row: Row, reason: string, summary: SendSummary): Promise<SendSummary> {
+  const prev = Number(await getKv(env, jobSendFailKey(row.id)));
+  const attempts = (Number.isFinite(prev) && prev > 0 ? prev : 0) + 1;
+  await putKv(env, jobSendFailKey(row.id), String(attempts));
+  if (row.job_type === 'fixed') {
+    await saveFixedTerms(env, nextFixedTermsState(await loadFixedTerms(env), row.job_id));
+    if (fixedTermsHoldActive(await loadFixedTerms(env))) await noteHeldFixedProposals(env);
+  }
+  if (attempts >= s.caps.stopAfterJobErrors) {
+    await delKv(env, jobSendFailKey(row.id));
+    await delKv(env, paymentTermsNextKey(row.id));
+    await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: reason });
+    summary.note = `Stopped retrying this job after ${attempts} payment-terms errors. ${reason}`;
+    return summary;
+  }
+  await putKv(env, paymentTermsNextKey(row.id), String(Date.now() + paymentTermsRetryDelayMs(attempts)));
+  const held = row.job_type === 'fixed' && fixedTermsHoldActive(await loadFixedTerms(env));
+  await setProposal(env, row.id, { status: 'approved', submitted_at: null, error: held ? FIXED_TERMS_HOLD_NOTE : reason });
+  summary.note = held
+    ? FIXED_TERMS_HOLD_NOTE
+    : `This job's payment terms could not be read (${attempts} of ${s.caps.stopAfterJobErrors}). Waiting before the next try.`;
+  return summary;
+}
+
+async function noteFixedSendSucceeded(env: Env, row: Row) {
+  if (row.job_type !== 'fixed') return;
+  await clearFixedTermsHold(env);
+  await clearHeldFixedNotes(env);
 }
 
 export async function runSender(env: Env): Promise<SendSummary | null> {
@@ -348,22 +393,32 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
   }
   const fixedOk = live.fixedPriceTermsAcknowledged ? 1 : 0;
   const refusedJob = await lastRefusedJobId(env);
+  const termsHold = await loadFixedTerms(env);
+  const holdActive = fixedTermsHoldActive(termsHold);
+  if (holdActive) await noteHeldFixedProposals(env);
+  else await clearHeldFixedNotes(env);
+  const cooling = await paymentTermsCoolingIds(env);
+  const holdSql = holdActive ? " AND IFNULL(p.job_type, '') != 'fixed'" : '';
+  const coolSql = cooling.length ? ` AND p.id NOT IN (${cooling.map(() => '?').join(',')})` : '';
   const cols = 'p.id, p.job_id, p.title, p.job_type, p.cover_letter, p.bid, p.create_params, p.score, p.submitted_at, p.approved_at, p.approved_via, p.settings_snapshot, p.retried_at';
   const manualRow = await env.DB.prepare(
     `SELECT ${cols}
      FROM proposals p WHERE p.status = 'approved' AND p.approved_via = 'dashboard' AND p.is_example = 0
      AND (p.job_type IS NOT 'fixed' OR ? = 1 OR json_extract(p.settings_snapshot, '$.fixedPriceTermsAcknowledged') = 1)
+     ${holdSql}${coolSql}
      ORDER BY CASE WHEN p.job_id = ? THEN 1 ELSE 0 END, p.approved_at ASC LIMIT 1`,
-  ).bind(fixedOk, refusedJob).first<Row>();
+  ).bind(fixedOk, ...cooling, refusedJob).first<Row>();
   // Review: the closest match first. Auto: the newest job first, since speed after posting matters most (Siv, Oct 27).
   // A job Upwork just refused to open stays last, so the other approvals are not stuck behind it.
+  // A fixed-price payment-terms hold skips fixed jobs. A job waiting out its own backoff is skipped too.
   const order = state.mode === 'auto' ? 'j.posted_at DESC, p.created_at DESC' : 'p.score DESC, p.created_at ASC';
   const row = manualRow ?? await env.DB.prepare(
     `SELECT ${cols}
      FROM proposals p LEFT JOIN jobs j ON j.id = p.job_id
      WHERE p.status = 'approved' AND p.is_example = 0 AND (p.job_type IS NOT 'fixed' OR ? = 1 OR json_extract(p.settings_snapshot, '$.fixedPriceTermsAcknowledged') = 1)
+     ${holdSql}${coolSql}
      ORDER BY CASE WHEN p.job_id = ? THEN 1 ELSE 0 END, ${order} LIMIT 1`,
-  ).bind(fixedOk, refusedJob).first<Row>();
+  ).bind(fixedOk, ...cooling, refusedJob).first<Row>();
   // Caps, hours, boost and bid rules come from the approval snapshot. The Sending switch stays live.
   const s = row ? await ensureSendSettings(env, row, live) : live;
   const counts = await countSent(env, s);
@@ -376,9 +431,22 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
   const hasUnknown = await env.DB.prepare("SELECT 1 FROM proposals WHERE status = 'unknown' LIMIT 1").first();
   if (gate && !(hasUnknown && live.sendingEnabled && !state.paused && state.upwork.connected)) { await setNote(env, gate); return null; }
   if (!gate && !row) {
-    const fixedWaiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM proposals WHERE status = 'approved' AND job_type = 'fixed'").first<{ n: number }>();
-    await setNote(env, fixedWaiting?.n ? `${fixedWaiting.n} fixed-price proposal(s) wait for the Upwork terms acknowledgement (Settings → Sending).` : 'Nothing approved to send.');
-    if (!hasUnknown) return null;
+    if (holdActive) {
+      await setNote(env, FIXED_TERMS_HOLD_NOTE);
+      if (!hasUnknown) return null;
+    } else {
+      const fixedWaiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM proposals WHERE status = 'approved' AND job_type = 'fixed'").first<{ n: number }>();
+      const coolingNow = cooling.length
+        ? await env.DB.prepare(`SELECT COUNT(*) AS n FROM proposals WHERE status = 'approved' AND id IN (${cooling.map(() => '?').join(',')})`).bind(...cooling).first<{ n: number }>()
+        : { n: 0 };
+      const note = coolingNow?.n
+        ? 'A job is waiting to retry after Upwork could not read its payment terms.'
+        : fixedWaiting?.n
+          ? `${fixedWaiting.n} fixed-price proposal(s) wait for the Upwork terms acknowledgement (Settings → Sending).`
+          : 'Nothing approved to send.';
+      await setNote(env, note);
+      if (!hasUnknown) return null;
+    }
   }
   const held = Number(await getKv(env, 'send:retryAt')) > Date.now();
   if (held && !hasUnknown) {
@@ -580,6 +648,7 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
         await pauseForWarning(env, 'sending', msg);
         summary.note = `Preview failed: ${msg}`; return summary;
       }
+      if (kind === 'payment_terms') return await notePaymentTerms(env, s, row, msg, summary);
       // A closed job or a real refusal is finished. Payment-terms and other job-specific errors are not.
       if (!isImmediateAccountPause(msg) && (isTerminalJobError(msg) || (kind === 'refused' && !isRetryableJobSendError(msg, kind)))) {
         await setProposal(env, row.id, { status: 'failed', submitted_at: null, error: `Upwork refused the proposal: ${msg}` });
@@ -718,6 +787,8 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
       summary.sent = 1; summary.note = `last proposal sent at ${new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: s.caps.timezone })}${boost ? ` (boosted, bid ${boost} Connects)` : ''}`;
       const after = await readBalance(client, state).catch(() => null) ?? (balance !== null && finalCost !== null ? balance - finalCost - (boost ?? 0) : null);
       await delKv(env, jobSendFailKey(row.id));
+      await delKv(env, paymentTermsNextKey(row.id));
+      await noteFixedSendSucceeded(env, row);
       await patchState(env, { lastSendAt: new Date().toISOString(), consecutiveErrors: 0, lastErrorJobId: null, ...(after !== null ? { connectsBalance: after } : {}) });
       await checkConnectsAlert(env, after);
       await env.DB.prepare("INSERT INTO runs (finished_at, submitted, note) VALUES (datetime('now'), 1, ?)").bind(summary.note).run();
@@ -769,6 +840,8 @@ async function runSenderLocked(env: Env, lease: string): Promise<SendSummary | n
     summary.sent = 1; summary.note = `last proposal sent at ${new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', timeZone: s.caps.timezone })}${boost ? ` (boosted, bid ${boost} Connects)` : ''}`;
     const after = await readBalance(client, state).catch(() => null) ?? (balance !== null && finalCost !== null ? balance - finalCost - (boost ?? 0) : null);
     await delKv(env, jobSendFailKey(row.id));
+    await delKv(env, paymentTermsNextKey(row.id));
+    await noteFixedSendSucceeded(env, row);
     await patchState(env, { lastSendAt: new Date().toISOString(), consecutiveErrors: 0, lastErrorJobId: null, ...(after !== null ? { connectsBalance: after } : {}) });
     await checkConnectsAlert(env, after);
     await env.DB.prepare("INSERT INTO runs (finished_at, submitted, note) VALUES (datetime('now'), 1, ?)").bind(summary.note).run();

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { handleApi } from '../src/api';
-import { getKv } from '../src/kv';
+import { getKv, putKv } from '../src/kv';
 import { McpToolError, type McpClient, type ToolResult } from '../src/mcp';
 import { publicMcpResult } from '../src/pipeline/mcpResult';
 import { runSender } from '../src/pipeline/send';
@@ -70,7 +70,17 @@ const proposal = (e: ReturnType<typeof env>, id: number) =>
     id: number; job_id: string; status: string; error: string | null; mcp_result: string | null; retried_at: string | null; upwork_proposal_id: string | null;
   };
 
-function install(failing: Set<string>, mode: 'terms' | 'auth' | 'ok' = 'terms') {
+function otherError() {
+  const text = 'upstream timeout, try again';
+  const result: ToolResult = {
+    isError: true,
+    content: [{ type: 'text', text: JSON.stringify({ reason: text, trace_id: 'other-trace' }) }],
+    structuredContent: { reason: text, trace_id: 'other-trace' },
+  };
+  return new McpToolError(`Upwork manage_proposals: ${text}`, publicMcpResult('manage_proposals', result));
+}
+
+function install(failing: Set<string>, mode: 'terms' | 'auth' | 'other' = 'terms') {
   const calls: string[] = [];
   const logs: string[] = [];
   vi.spyOn(console, 'log').mockImplementation((line?: unknown) => { if (typeof line === 'string') logs.push(line); });
@@ -86,8 +96,8 @@ function install(failing: Set<string>, mode: 'terms' | 'auth' | 'ok' = 'terms') 
           if (err.mcpResult) client.observe?.('manage_proposals', { isError: true, content: err.mcpResult.content, structuredContent: err.mcpResult.structuredContent });
           throw err;
         }
-        if (mode === 'terms' && failing.has(jobId)) {
-          const err = termsError();
+        if ((mode === 'terms' || mode === 'other') && failing.has(jobId)) {
+          const err = mode === 'other' ? otherError() : termsError();
           if (err.mcpResult) client.observe?.('manage_proposals', { isError: true, content: err.mcpResult.content, structuredContent: err.mcpResult.structuredContent });
           throw err;
         }
@@ -111,13 +121,20 @@ describe('one bad job does not pause bidding', () => {
     await approve(e, JOBS[0], '2026-12-10 12:00:00');
     const { calls, logs } = install(new Set([JOBS[0]]));
     await runSender(e);
+    const wait1 = Number(await getKv(e, 'send:paymentTerms:1'));
+    expect(wait1).toBeGreaterThan(Date.now() + 4 * 60_000);
+    expect(wait1).toBeLessThan(Date.now() + 6 * 60_000);
     expect(proposal(e, 1).status).toBe('approved');
-    expect((await loadState(e)).consecutiveErrors).toBe(1);
+    expect((await loadState(e)).consecutiveErrors).toBe(0);
     expect((await loadState(e)).paused).toBe(false);
     await runSender(e);
-    expect(proposal(e, 1).status).toBe('approved');
-    expect((await loadState(e)).consecutiveErrors).toBe(1);
-    expect((await loadState(e)).paused).toBe(false);
+    expect(calls).toEqual([JOBS[0]]);
+    await putKv(e, 'send:paymentTerms:1', String(Date.now() - 1));
+    await runSender(e);
+    const wait2 = Number(await getKv(e, 'send:paymentTerms:1'));
+    expect(wait2).toBeGreaterThan(Date.now() + 14 * 60_000);
+    expect(wait2).toBeLessThan(Date.now() + 16 * 60_000);
+    await putKv(e, 'send:paymentTerms:1', String(Date.now() - 1));
     await runSender(e);
     const row = proposal(e, 1);
     expect(calls).toEqual([JOBS[0], JOBS[0], JOBS[0]]);
@@ -128,8 +145,8 @@ describe('one bad job does not pause bidding', () => {
     expect(row.upwork_proposal_id).toBeNull();
     const state = await loadState(e);
     expect(state.paused).toBe(false);
-    expect(state.consecutiveErrors).toBe(1);
-    expect(state.lastErrorJobId).toBe(JOBS[0]);
+    expect(state.consecutiveErrors).toBe(0);
+    expect(state.lastErrorJobId).toBeNull();
     expect(await getKv(e, 'send:jobFails:1')).toBeNull();
     const sent = logs.flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } }).filter((line) => line.msg === 'upwork send response');
     expect(sent.length).toBeGreaterThan(0);
@@ -141,7 +158,7 @@ describe('one bad job does not pause bidding', () => {
     await approve(e, JOBS[0], '2026-12-10 12:00:00');
     await approve(e, JOBS[1], '2026-12-10 12:01:00');
     await approve(e, JOBS[2], '2026-12-10 12:02:00');
-    install(new Set(JOBS));
+    install(new Set(JOBS), 'other');
     for (let n = 0; n < 3; n++) await runSender(e);
     expect(proposal(e, 1)).toMatchObject({ status: 'failed' });
     expect((await loadState(e)).paused).toBe(false);
@@ -155,10 +172,10 @@ describe('one bad job does not pause bidding', () => {
     expect(state.paused).toBe(true);
     expect(state.consecutiveErrors).toBe(3);
     expect(state.pausedReason).toContain('different jobs');
-    expect(state.pausedReason).toContain("Could not read this job's payment terms");
+    expect(state.pausedReason).toContain('upstream timeout');
     expect(proposal(e, 3).status).toBe('approved');
-    expect(proposal(e, 1).mcp_result).toContain(TRACE);
-    expect(proposal(e, 2).mcp_result).toContain(TRACE);
+    expect(proposal(e, 1).mcp_result).toContain('other-trace');
+    expect(proposal(e, 2).mcp_result).toContain('other-trace');
   });
 
   it('pauses immediately on an auth error and leaves the job approved', async () => {
@@ -181,7 +198,9 @@ describe('one bad job does not pause bidding', () => {
     await approve(e, JOBS[0], '2026-12-10 12:00:00');
     install(new Set([JOBS[0]]));
     await runSender(e);
+    await putKv(e, 'send:paymentTerms:1', '0');
     await runSender(e);
+    await putKv(e, 'send:paymentTerms:1', '0');
     await runSender(e);
     expect(proposal(e, 1).status).toBe('failed');
     const first = await handleApi(post('/api/proposals/1/retry'), e, '/api/proposals/1/retry');
@@ -208,7 +227,7 @@ describe('one bad job does not pause bidding', () => {
     await approve(e, JOBS[0], '2026-12-10 12:00:00');
     await approve(e, JOBS[1], '2026-12-10 12:01:00');
     await approve(e, JOBS[2], '2026-12-10 12:02:00');
-    install(new Set([JOBS[0], JOBS[2]]));
+    install(new Set([JOBS[0], JOBS[2]]), 'other');
     await runSender(e);
     await runSender(e);
     await runSender(e);
@@ -217,7 +236,7 @@ describe('one bad job does not pause bidding', () => {
     await runSender(e);
     expect(proposal(e, 2)).toMatchObject({ status: 'submitted', upwork_proposal_id: 'synthetic', error: null, mcp_result: null });
     expect(await loadState(e)).toMatchObject({ paused: false, consecutiveErrors: 0, lastErrorJobId: null });
-    expect(proposal(e, 1).mcp_result).toContain(TRACE);
+    expect(proposal(e, 1).mcp_result).toContain('other-trace');
     await runSender(e);
     expect(proposal(e, 3).status).toBe('approved');
     expect(await loadState(e)).toMatchObject({ paused: false, consecutiveErrors: 1, lastErrorJobId: JOBS[2] });

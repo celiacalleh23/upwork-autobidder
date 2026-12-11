@@ -173,8 +173,9 @@ it('8. Manual Approve: no random delay, and the request does not start a cancell
   const settings = structuredClone(DEFAULT_SETTINGS);
   settings.sendingEnabled = true;
   settings.caps.gapMinutes = 10;
-  const state = { ...structuredClone(DEFAULT_STATE), lastSendAt: new Date().toISOString(), upwork: { ...DEFAULT_STATE.upwork, connected: true } };
-  expect(sendGate(state, settings, { sentToday: 0, sentLastHour: 0 }, new Date(), true)).toBeNull();
+  const now = new Date('2026-06-15T16:00:00Z');
+  const state = { ...structuredClone(DEFAULT_STATE), lastSendAt: now.toISOString(), upwork: { ...DEFAULT_STATE.upwork, connected: true } };
+  expect(sendGate(state, settings, { sentToday: 0, sentLastHour: 0 }, now, true)).toBeNull();
   expect(await autoSendWait(env(), { ...state, mode: 'review' })).toBeNull();
   const e = env();
   e.sqlite.prepare("INSERT INTO proposals (job_id, title, cover_letter, status) VALUES ('2119044137876131997', 'Klaviyo flows', 'Hi there, the letter is ready for this Klaviyo job.', 'pending')").run();
@@ -192,8 +193,9 @@ it('9. Auto-mode approvals: the random delay is still applied', async () => {
   expect(wait).toMatch(/random \/ humanized/);
   const settings = structuredClone(DEFAULT_SETTINGS);
   settings.sendingEnabled = true;
-  const state = { ...structuredClone(DEFAULT_STATE), mode: 'auto' as const, lastSendAt: new Date().toISOString(), upwork: { ...DEFAULT_STATE.upwork, connected: true } };
-  expect(sendGate(state, settings, { sentToday: 0, sentLastHour: 0 }, new Date(), false)).toMatch(/min apart/);
+  const now = new Date('2026-06-15T16:00:00Z');
+  const state = { ...structuredClone(DEFAULT_STATE), mode: 'auto' as const, lastSendAt: new Date(now.getTime() - 60_000).toISOString(), upwork: { ...DEFAULT_STATE.upwork, connected: true } };
+  expect(sendGate(state, settings, { sentToday: 0, sentLastHour: 0 }, now, false)).toMatch(/min apart/);
 });
 
 it('10. Upwork returns a proposal id: the status is submitted right away', async () => {

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { isAccountWarning, McpAuthError, McpError, McpToolError, throttleWait } from '../src/mcp';
-import { alertAction, classifyFailure, connectsGate, FRESH_JOB_DETAILS_MS, isAccountSendError, isImmediateAccountPause, isJobClosedOrMissing, isRetryableJobSendError, isTerminalJobError, jobDetailsAreFresh, lookupRetryDelayMs, readConfirm, sendGate } from '../src/pipeline/sendRules';
+import { alertAction, classifyFailure, connectsGate, FRESH_JOB_DETAILS_MS, isAccountSendError, isImmediateAccountPause, isJobClosedOrMissing, isRetryableJobSendError, isTerminalJobError, jobDetailsAreFresh, lookupRetryDelayMs, paymentTermsRetryDelayMs, readConfirm, sendGate } from '../src/pipeline/sendRules';
 import { DEFAULT_SETTINGS, DEFAULT_STATE, validateSettings, type Settings, type State } from '../src/settings';
 
 // Siv's settings (BUILD_PLAN §11a): 24/7, no caps, 5 min apart, no floor, sending switched on.
@@ -105,7 +105,11 @@ describe('send error scope', () => {
   it('treats payment terms as a retryable job error and auth or an empty Connects balance as an account pause', () => {
     expect(isAccountSendError(terms)).toBe(false);
     expect(isTerminalJobError(terms)).toBe(false);
-    expect(isRetryableJobSendError(terms, 'refused')).toBe(true);
+    expect(classifyFailure(new McpToolError(`${terms}. Try again. (trace_id abc)`))).toBe('payment_terms');
+    expect(isRetryableJobSendError(terms, 'payment_terms')).toBe(false);
+    expect(paymentTermsRetryDelayMs(1)).toBe(5 * 60_000);
+    expect(paymentTermsRetryDelayMs(2)).toBe(15 * 60_000);
+    expect(paymentTermsRetryDelayMs(3)).toBe(30 * 60_000);
     expect(isImmediateAccountPause(terms)).toBe(false);
     expect(isImmediateAccountPause('Upwork manage_proposals: unauthorized: invalid access token')).toBe(true);
     expect(isImmediateAccountPause('Upwork refused the sign-in (401)')).toBe(true);

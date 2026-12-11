@@ -37,7 +37,7 @@ export function connectsGate(balance: number | null, cost: number | null, s: Set
 
 // warning: an account warning (pause everything); throttle: Upwork's per-minute limit, nothing done (try again next run).
 // transient: Upwork's tool answered with a retryable upstream outage. Nothing was decided about the job or the proposal.
-export type FailureKind = 'needs_confirmation' | 'warning' | 'throttle' | 'refused' | 'ambiguous' | 'transient';
+export type FailureKind = 'needs_confirmation' | 'warning' | 'throttle' | 'refused' | 'ambiguous' | 'transient' | 'payment_terms';
 
 interface ToolErrorDetail { error_code?: string; reason?: string; retryable?: boolean }
 
@@ -95,6 +95,9 @@ export function classifyFailure(e: unknown): FailureKind {
   const msg = e instanceof Error ? e.message : String(e);
   if (isAccountWarning(msg)) return 'warning';
   if (/\b429\b|rate.?limit|too many requests|\bthrottled?\b/i.test(msg)) return 'throttle';
+  // Upwork's fixed-price create fails this way before it reads the job. "Try again" is in the text,
+  // but it is this job's payment terms, not a dropped connection and not an account pause.
+  if (/could not read this job'?s payment terms/i.test(msg)) return 'payment_terms';
   // "Jobs are being opened too quickly" is the same kind of temporary outage as a retryable UPSTREAM lookup.
   // It is checked before the confirmation rule, which also matches the word "permission".
   if (isTransientUpstream(e) || (e instanceof McpToolError && /opened too quickly/i.test(msg))) return 'transient';
@@ -128,10 +131,19 @@ export function isTerminalJobError(message: string): boolean {
 // A job-specific send error that may clear on a later try, such as unread payment terms.
 // Ambiguous preview failures are included so one job cannot fill the global pause by itself.
 export function isRetryableJobSendError(message: string, kind: FailureKind): boolean {
+  if (kind === 'payment_terms' || /could not read this job'?s payment terms/i.test(message)) return false;
   if (isAccountSendError(message) || isTerminalJobError(message)) return false;
   if (kind === 'throttle' || kind === 'warning' || kind === 'transient') return false;
-  if (/could not read|payment terms|unable to (?:read|load|fetch)|couldn't read/i.test(message)) return true;
+  if (/could not read|unable to (?:read|load|fetch)|couldn't read/i.test(message)) return true;
   return kind === 'ambiguous' || kind === 'needs_confirmation';
+}
+
+// Waits before the next try of the same job: 5 minutes, then 15, then 30. The attempt count is 1-based.
+export const PAYMENT_TERMS_BACKOFF_MS = [5, 15, 30].map((minutes) => minutes * 60_000);
+
+export function paymentTermsRetryDelayMs(attempt: number): number {
+  const index = Math.min(PAYMENT_TERMS_BACKOFF_MS.length, Math.max(1, Math.floor(attempt))) - 1;
+  return PAYMENT_TERMS_BACKOFF_MS[index];
 }
 
 // Job re-checks after a transient lookup failure. Three calls total, then stop.

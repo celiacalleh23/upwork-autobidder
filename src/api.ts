@@ -21,6 +21,7 @@ import { sendDailyReport } from './pipeline/report';
 import { displayNote } from './pipeline/proposalNote';
 import { traceIdOf } from './pipeline/mcpResult';
 import { delKv } from './kv';
+import { fixedTermsHoldActive, loadFixedTerms, paymentTermsNextKey } from './pipeline/fixedTerms';
 import { dayStartUtc, loadMonthConnects, loadTodayConnects } from './pipeline/connectsReport';
 export { dayStartUtc };
 const json = (data: unknown, status = 200) =>
@@ -374,6 +375,7 @@ export async function handleApi(req: Request, env: Env, path: string, ctx?: Pick
         ).bind(id).run();
         if (!updated.meta.changes) return fail('This proposal can no longer be retried', 409);
         await delKv(env, `send:jobFails:${id}`);
+        await delKv(env, paymentTermsNextKey(id));
         return json({ ok: true, status: 'approved' });
       }
       if (method === 'POST' && action === 'approve') {
@@ -448,7 +450,7 @@ async function readJson(req: Request): Promise<Record<string, unknown>> {
 }
 
 async function getState(env: Env) {
-  const [state, settings] = await Promise.all([loadState(env), loadSettings(env)]);
+  const [state, settings, terms] = await Promise.all([loadState(env), loadSettings(env), loadFixedTerms(env)]);
   const since = dayStartUtc(settings.caps.timezone);
   const todaySpend = await loadTodayConnects(env);
   const [jobs, props, waiting, approved, examples] = await env.DB.batch<Record<string, number | null>>([
@@ -495,6 +497,7 @@ async function getState(env: Env) {
       approved: approved.results[0]?.n ?? 0,
     },
     hasExamples: (examples.results[0]?.n ?? 0) > 0,
+    fixedTermsHoldUntil: fixedTermsHoldActive(terms) && terms.until ? new Date(terms.until).toISOString() : null,
   };
 }
 
